@@ -82,6 +82,8 @@ struct FakeConfig {
     omit_session_id: bool,
     silent_session_start: bool,
     ignore_interrupt: bool,
+    null_model_id: bool,
+    disable_sandbox: bool,
 }
 
 impl Default for FakeConfig {
@@ -94,6 +96,8 @@ impl Default for FakeConfig {
             omit_session_id: false,
             silent_session_start: false,
             ignore_interrupt: false,
+            null_model_id: false,
+            disable_sandbox: false,
         }
     }
 }
@@ -120,6 +124,9 @@ where
     let (client_io, agent_io) = tokio::io::duplex(1 << 16);
     let (bridge_io, host_io) = tokio::io::duplex(1 << 16);
 
+    let bridge_options = bridge::BridgeOptions {
+        disable_sandbox: config.disable_sandbox,
+    };
     tokio::spawn(fake_muse(
         host_io,
         seen.host.clone(),
@@ -129,10 +136,11 @@ where
     let (bridge_read, bridge_write) = tokio::io::split(bridge_io);
     let (msp, events) = Msp::connect(bridge_read, bridge_write);
     let (agent_read, agent_write) = tokio::io::split(agent_io);
-    tokio::spawn(bridge::serve(
+    tokio::spawn(bridge::serve_with_options(
         ByteStreams::new(agent_write.compat_write(), agent_read.compat()),
         msp,
         events,
+        bridge_options,
     ));
 
     let (client_read, client_write) = tokio::io::split(client_io);
@@ -902,6 +910,73 @@ async fn a_model_change_keeps_a_level_it_has() {
     .await;
 }
 
+#[tokio::test]
+async fn a_session_with_no_model_shows_muses_default() {
+    let config = FakeConfig {
+        null_model_id: true,
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        initialize(&cx).await;
+        let session = cx
+            .send_request(NewSessionRequest::new("/tmp"))
+            .block_task()
+            .await?;
+        let opts = session.config_options.expect("config options");
+        let model = opts
+            .iter()
+            .find(|o| o.id.0.as_ref() == "model")
+            .expect("model option");
+        let agent_client_protocol::v1::schema::SessionConfigKind::Select(sel) = &model.kind else {
+            panic!("expected select");
+        };
+        assert_eq!(sel.current_value.0.as_ref(), "wonder");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ask_first_sends_the_ask_me_profile() {
+    let config = FakeConfig {
+        disable_sandbox: true,
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, _| {
+        initialize(&cx).await;
+        let session = cx
+            .send_request(NewSessionRequest::new("/tmp"))
+            .block_task()
+            .await?;
+        let meta = session.meta.expect("posture _meta present");
+        assert_eq!(meta["muse"]["permissionProfile"], ":ask-me");
+        assert_eq!(meta["muse"]["approvalAxis"], "promptUnmatched");
+
+        cx.send_request(SetSessionModeRequest::new(
+            session.session_id.clone(),
+            "allowAll",
+        ))
+        .block_task()
+        .await?;
+        cx.send_request(SetSessionModeRequest::new(
+            session.session_id,
+            "promptUnmatched",
+        ))
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        seen.asked("session/start")[0]["permissionProfile"],
+        ":ask-me"
+    );
+    let prof_sets = seen.asked("session/setPermissionProfile");
+    assert_eq!(prof_sets.len(), 2);
+    assert_eq!(prof_sets[0]["profileId"], ":unrestricted");
+    assert_eq!(prof_sets[1]["profileId"], ":ask-me");
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -960,6 +1035,22 @@ async fn fake_muse(
                 let mut sess = session_object("s-1");
                 if config.omit_session_id {
                     sess.as_object_mut().unwrap().remove("sessionId");
+                }
+                if config.null_model_id {
+                    sess["modelId"] = Value::Null;
+                }
+                if let Some(profile) = params.get("permissionProfile").and_then(Value::as_str) {
+                    let axis = if profile == ":unrestricted" {
+                        "allowAll"
+                    } else {
+                        "promptUnmatched"
+                    };
+                    sess["permissionState"] = json!({
+                        "profileId": profile,
+                        "reviewerAttached": false,
+                        "reviewerAuthority": "none",
+                        "axes": {"filesystem": "workspaceWrite", "network": "disabled", "approval": axis, "reviewer": "none"}
+                    });
                 }
                 answer(&mut write, &id, json!({"session": sess, "viewCursor": ""})).await
             }
@@ -1213,6 +1304,30 @@ async fn fake_muse(
                     &mut write,
                     &id,
                     json!({"commandId": params["commandId"], "status": "accepted"}),
+                )
+                .await
+            }
+            "session/setPermissionProfile" => {
+                let profile = params["profileId"].as_str().unwrap_or(":ask-me");
+                let axis = if profile == ":unrestricted" {
+                    "allowAll"
+                } else {
+                    "promptUnmatched"
+                };
+                answer(
+                    &mut write,
+                    &id,
+                    json!({
+                        "commandId": params["commandId"],
+                        "status": "accepted",
+                        "applyOutcome": "applied",
+                        "permissionState": {
+                            "profileId": profile,
+                            "reviewerAttached": false,
+                            "reviewerAuthority": "none",
+                            "axes": {"filesystem": "workspaceWrite", "network": "disabled", "approval": axis, "reviewer": "none"}
+                        }
+                    }),
                 )
                 .await
             }

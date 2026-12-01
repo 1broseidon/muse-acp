@@ -445,6 +445,20 @@ pub struct Model {
     pub default: bool,
 }
 
+fn format_model_label(id: &str, display_label: Option<&str>) -> String {
+    match display_label {
+        Some(label) if !label.is_empty() && label != id => label.to_string(),
+        _ if id.starts_with("muse-") => id
+            .split('-')
+            .filter(|part| !part.is_empty())
+            .map(capitalized)
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(label) if !label.is_empty() => label.to_string(),
+        _ => id.to_string(),
+    }
+}
+
 pub fn models(list: &Value) -> Vec<Model> {
     let strings = |entry: &Value, name: &str| -> Vec<String> {
         entry
@@ -459,7 +473,8 @@ pub fn models(list: &Value) -> Vec<Model> {
             })
             .unwrap_or_default()
     };
-    list.get("models")
+    let mut models: Vec<Model> = list
+        .get("models")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
@@ -476,8 +491,9 @@ pub fn models(list: &Value) -> Vec<Model> {
                     .map(|tier| (*tier).to_string())
                     .collect();
             }
+            let label = format_model_label(&id, str_field(entry, "displayLabel"));
             Some(Model {
-                label: str_field(entry, "displayLabel").unwrap_or(&id).to_string(),
+                label,
                 provider: str_field(entry, "providerId").map(str::to_string),
                 profile: str_field(entry, "profileId").map(str::to_string),
                 efforts,
@@ -493,7 +509,9 @@ pub fn models(list: &Value) -> Vec<Model> {
                 id,
             })
         })
-        .collect()
+        .collect();
+    models.sort_by_key(|model| !model.default);
+    models
 }
 
 /// The model and reasoning effort pickers, from the catalog and the session's
@@ -944,6 +962,27 @@ mod tests {
         assert_eq!(select_values(&initial[1]).0, "default");
         let after = config_options(&catalog, Some("wonder"), Some("medium"));
         assert_eq!(select_values(&after[1]).0, "medium");
+    }
+
+    #[test]
+    fn muse_ids_read_as_names() {
+        let catalog = models(&json!({"models": [
+            {"modelId": "muse-spark-1.3", "displayLabel": "muse-spark-1.3", "isDefault": false},
+            {"modelId": "muse-wonder-1.0", "displayLabel": "muse-wonder-1.0", "isDefault": true},
+            {"modelId": "custom-model", "displayLabel": "Custom Label", "isDefault": false}
+        ]}));
+        let labels: Vec<(&str, &str)> = catalog
+            .iter()
+            .map(|m| (m.id.as_str(), m.label.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("muse-wonder-1.0", "Muse Wonder 1.0"),
+                ("muse-spark-1.3", "Muse Spark 1.3"),
+                ("custom-model", "Custom Label"),
+            ]
+        );
     }
 
     #[test]

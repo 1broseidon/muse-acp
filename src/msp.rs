@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -176,25 +176,69 @@ impl Msp {
     }
 }
 
+/// Arguments and executable for spawning `muse serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServeArgs {
+    pub muse: PathBuf,
+    pub settings: Vec<(String, String)>,
+    pub trust_workspace: bool,
+    pub extra: Vec<String>,
+}
+
+impl ServeArgs {
+    pub fn new(
+        muse: PathBuf,
+        settings: Vec<(String, String)>,
+        trust_workspace: bool,
+        extra: Vec<String>,
+    ) -> Self {
+        Self {
+            muse,
+            settings,
+            trust_workspace,
+            extra,
+        }
+    }
+
+    /// Separate argv entries passed to the `muse` executable (never through a shell).
+    pub fn command_args(&self) -> Vec<String> {
+        let mut argv = vec!["serve".to_string()];
+        for (key, value) in &self.settings {
+            argv.push("-c".to_string());
+            argv.push(format!("{key}={value}"));
+        }
+        if self.trust_workspace {
+            argv.push("--trust-workspace".to_string());
+        }
+        argv.extend(self.extra.iter().cloned());
+        argv
+    }
+
+    /// True if the caller explicitly passed `--disable-sandbox` to `muse serve`.
+    pub fn disable_sandbox(&self) -> bool {
+        self.extra.iter().any(|arg| arg == "--disable-sandbox")
+    }
+
+    /// Builds the `muse serve` command without spawning it.
+    pub fn build_command(&self) -> Command {
+        let mut cmd = Command::new(&self.muse);
+        cmd.args(self.command_args())
+            .env_remove("META_API_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        cmd
+    }
+}
+
 /// Starts `muse serve` with the given arguments.
 ///
 /// `META_API_KEY` is removed from the child's environment because Muse
 /// prefers it over the account login, and this adapter exists to run on the
 /// person's subscription. A key stored with `muse auth set` is unaffected.
-/// stderr is inherited so the host's own diagnostics reach whoever runs us.
-pub fn spawn(
-    muse: &Path,
-    serve_args: &[String],
-) -> std::io::Result<(Child, Msp, mpsc::UnboundedReceiver<Event>)> {
-    let mut child = Command::new(muse)
-        .arg("serve")
-        .args(serve_args)
-        .env_remove("META_API_KEY")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()?;
+pub fn spawn(args: &ServeArgs) -> std::io::Result<(Child, Msp, mpsc::UnboundedReceiver<Event>)> {
+    let mut child = args.build_command().spawn()?;
     let stdin = child.stdin.take().expect("stdin was piped");
     let stdout = child.stdout.take().expect("stdout was piped");
     let (msp, events) = Msp::connect(stdout, stdin);

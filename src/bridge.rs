@@ -70,14 +70,32 @@ const TIMEOUT_TURN_SUBMIT: Duration = Duration::from_secs(30);
 const TIMEOUT_CONTROL: Duration = Duration::from_secs(10);
 const TIMEOUT_CANCEL_CONFIRM: Duration = Duration::from_secs(10);
 
+/// Launch-time options that affect bridge policy.
+#[derive(Debug, Clone, Default)]
+pub struct BridgeOptions {
+    /// True when the caller explicitly passed `--disable-sandbox` to `muse serve`.
+    pub disable_sandbox: bool,
+}
+
 /// Runs the agent until the client hangs up or the host exits.
 pub async fn serve(
     transport: impl ConnectTo<Agent> + 'static,
     msp: Msp,
     events: mpsc::UnboundedReceiver<Event>,
 ) -> Result<(), Error> {
+    serve_with_options(transport, msp, events, BridgeOptions::default()).await
+}
+
+/// Runs the agent with explicit [`BridgeOptions`].
+pub async fn serve_with_options(
+    transport: impl ConnectTo<Agent> + 'static,
+    msp: Msp,
+    events: mpsc::UnboundedReceiver<Event>,
+    options: BridgeOptions,
+) -> Result<(), Error> {
     let bridge = Arc::new(Bridge {
         msp,
+        options,
         granted: Mutex::default(),
         host: Mutex::default(),
         warned: Mutex::default(),
@@ -233,6 +251,7 @@ struct HostInfo {
 
 struct Bridge {
     msp: Msp,
+    options: BridgeOptions,
     /// The MSP capabilities the host granted at `initialize`.
     granted: Mutex<Vec<String>>,
     /// Host metadata negotiated at `initialize`.
@@ -260,6 +279,8 @@ struct Session {
     /// session cannot be given them any earlier: `session/resume` takes none.
     roots_pending: bool,
     mode: String,
+    permission_profile: Option<String>,
+    approval_axis: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     catalog: Vec<Model>,
@@ -316,6 +337,32 @@ struct Waiter {
     done: oneshot::Sender<Ended>,
     usage: Option<Usage>,
     order: u64,
+}
+
+struct AdoptedSession {
+    id: String,
+    modes: SessionModeState,
+    options: Vec<SessionConfigOption>,
+    meta: Option<serde_json::Map<String, Value>>,
+}
+
+fn posture_meta(
+    permission_profile: Option<&str>,
+    approval_axis: Option<&str>,
+) -> Option<serde_json::Map<String, Value>> {
+    if permission_profile.is_none() && approval_axis.is_none() {
+        return None;
+    }
+    let mut muse = serde_json::Map::new();
+    if let Some(profile) = permission_profile {
+        muse.insert("permissionProfile".to_string(), json!(profile));
+    }
+    if let Some(axis) = approval_axis {
+        muse.insert("approvalAxis".to_string(), json!(axis));
+    }
+    let mut meta = serde_json::Map::new();
+    meta.insert("muse".to_string(), Value::Object(muse));
+    Some(meta)
 }
 
 /// How a turn ended, as the prompt waiting on it needs to know.
@@ -513,6 +560,19 @@ impl Bridge {
         )
     }
 
+    /// Permission profile to pass to MSP on durable hosts. Ephemeral hosts
+    /// (`--no-session-log`) refuse any `permissionProfile` (`permission_profile_ephemeral_fixed`).
+    fn desired_permission_profile(&self, mode: Option<&str>) -> Option<&'static str> {
+        if lock(&self.host).ephemeral {
+            return None;
+        }
+        match mode {
+            Some("allowAll") if self.options.disable_sandbox => Some(":unrestricted"),
+            Some("allowAll") => None,
+            _ => Some(":ask-me"),
+        }
+    }
+
     async fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
         let opening = self.opening(
             request.cwd,
@@ -523,16 +583,23 @@ impl Bridge {
         if let Some(config) = &opening.config {
             params["config"] = config.clone();
         }
+        if let Some(profile) = self.desired_permission_profile(None) {
+            params["permissionProfile"] = json!(profile);
+        }
         let started = self
             .msp
             .request_within("session/start", params, TIMEOUT_SESSION_OPEN)
             .await
             .map_err(refused)?;
         let session = started.get("session").unwrap_or(&Value::Null);
-        let (id, modes, options) = self.adopt(session, "session/start", opening, false).await?;
-        Ok(NewSessionResponse::new(id)
-            .modes(modes)
-            .config_options(options))
+        let adopted = self.adopt(session, "session/start", opening, false).await?;
+        let mut resp = NewSessionResponse::new(adopted.id)
+            .modes(adopted.modes)
+            .config_options(adopted.options);
+        if let Some(meta) = adopted.meta {
+            resp = resp.meta(meta);
+        }
+        Ok(resp)
     }
 
     /// Reopens a stored conversation and replays it to the client before
@@ -548,7 +615,7 @@ impl Bridge {
             &request.mcp_servers,
         );
         let resumed = self
-            .resume(&request.session_id.0, opening.config.clone(), true)
+            .resume(&request.session_id.0, opening.config.clone(), true, None)
             .await?;
         let items = resumed.pointer("/history/items").and_then(Value::as_array);
         for item in items.map(Vec::as_slice).unwrap_or_default() {
@@ -557,10 +624,14 @@ impl Bridge {
             }
         }
         let session = resumed.get("session").unwrap_or(&Value::Null);
-        let (_, modes, options) = self.adopt(session, "session/resume", opening, true).await?;
-        Ok(LoadSessionResponse::new()
-            .modes(modes)
-            .config_options(options))
+        let adopted = self.adopt(session, "session/resume", opening, true).await?;
+        let mut resp = LoadSessionResponse::new()
+            .modes(adopted.modes)
+            .config_options(adopted.options);
+        if let Some(meta) = adopted.meta {
+            resp = resp.meta(meta);
+        }
+        Ok(resp)
     }
 
     /// Reopens a stored conversation without replaying it: the client keeps
@@ -575,13 +646,17 @@ impl Bridge {
             &request.mcp_servers,
         );
         let resumed = self
-            .resume(&request.session_id.0, opening.config.clone(), false)
+            .resume(&request.session_id.0, opening.config.clone(), false, None)
             .await?;
         let session = resumed.get("session").unwrap_or(&Value::Null);
-        let (_, modes, options) = self.adopt(session, "session/resume", opening, true).await?;
-        Ok(ResumeSessionResponse::new()
-            .modes(modes)
-            .config_options(options))
+        let adopted = self.adopt(session, "session/resume", opening, true).await?;
+        let mut resp = ResumeSessionResponse::new()
+            .modes(adopted.modes)
+            .config_options(adopted.options);
+        if let Some(meta) = adopted.meta {
+            resp = resp.meta(meta);
+        }
+        Ok(resp)
     }
 
     async fn resume(
@@ -589,6 +664,7 @@ impl Bridge {
         session_id: &str,
         config: Option<Value>,
         with_history: bool,
+        mode: Option<&str>,
     ) -> Result<Value, Error> {
         let mut params = json!({
             "commandId": command_id(),
@@ -600,6 +676,9 @@ impl Bridge {
         }
         if let Some(config) = config {
             params["config"] = config;
+        }
+        if let Some(profile) = self.desired_permission_profile(mode) {
+            params["permissionProfile"] = json!(profile);
         }
         self.msp
             .request_within("session/resume", params, TIMEOUT_SESSION_OPEN)
@@ -614,7 +693,7 @@ impl Bridge {
         source_method: &str,
         opening: Opening,
         roots_pending: bool,
-    ) -> Result<(String, SessionModeState, Vec<SessionConfigOption>), Error> {
+    ) -> Result<AdoptedSession, Error> {
         let id = session
             .get("sessionId")
             .and_then(Value::as_str)
@@ -638,6 +717,15 @@ impl Bridge {
             .and_then(Value::as_str)
             .unwrap_or("onRequest")
             .to_string();
+        let permission_profile = session
+            .pointer("/permissionState/profileId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let approval_axis = session
+            .pointer("/permissionState/axes/approval")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let meta = posture_meta(permission_profile.as_deref(), approval_axis.as_deref());
         let model = session
             .get("modelId")
             .and_then(Value::as_str)
@@ -654,13 +742,20 @@ impl Bridge {
                 opening,
                 roots_pending,
                 mode,
+                permission_profile,
+                approval_axis,
                 model,
                 catalog,
                 running,
                 ..Session::default()
             },
         );
-        Ok((id, modes, options))
+        Ok(AdoptedSession {
+            id,
+            modes,
+            options,
+            meta,
+        })
     }
 
     /// A session's directory, folders and MCP servers, as MSP takes them.
@@ -683,7 +778,7 @@ impl Bridge {
 
     async fn prompt(&self, request: PromptRequest) -> Result<PromptResponse, Error> {
         let session_id = request.session_id.0.to_string();
-        let (opening, roots_pending) = {
+        let (opening, roots_pending, mode) = {
             let mut sessions = lock(&self.sessions);
             let session = sessions
                 .get_mut(&session_id)
@@ -691,6 +786,7 @@ impl Bridge {
             (
                 session.opening.clone(),
                 std::mem::take(&mut session.roots_pending),
+                session.mode.clone(),
             )
         };
         if let Err(message) = translate::validate_images(&request.prompt) {
@@ -723,7 +819,10 @@ impl Bridge {
             command = retry;
             params["commandId"] = json!(command);
             params["workspaceRoots"] = json!(opening.roots);
-            if let Err(error) = self.resume(&session_id, opening.config, false).await {
+            if let Err(error) = self
+                .resume(&session_id, opening.config, false, Some(&mode))
+                .await
+            {
                 self.forget_waiter(&session_id, &command);
                 return Err(error);
             }
@@ -901,6 +1000,53 @@ impl Bridge {
             .request_within("session/setApprovalMode", params, TIMEOUT_SETTING)
             .await
             .map_err(refused)?;
+        let current_profile = lock(&self.sessions)
+            .get(&session_id)
+            .and_then(|s| s.permission_profile.clone());
+        let target_profile = self.desired_permission_profile(Some(&mode));
+        if let Some(profile) = target_profile
+            && current_profile.as_deref() != Some(profile)
+            && lock(&self.host).experimental_api
+        {
+            let profile_params = json!({
+                "commandId": command_id(),
+                "sessionId": session_id,
+                "profileId": profile,
+            });
+            match self
+                .msp
+                .request_within(
+                    "session/setPermissionProfile",
+                    profile_params,
+                    TIMEOUT_SETTING,
+                )
+                .await
+            {
+                Ok(result) => {
+                    if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
+                        session.permission_profile = result
+                            .pointer("/permissionState/profileId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| Some(profile.to_string()));
+                        session.approval_axis = result
+                            .pointer("/permissionState/axes/approval")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                    }
+                }
+                Err(error) if error.kind() == Some("methodNotFound") || error.code == -32601 => {
+                    self.warn_once(
+                        "missing:session/setPermissionProfile",
+                        format!(
+                            "muse serve {} does not support session/setPermissionProfile; posture will apply on next resume",
+                            self.host_version()
+                        ),
+                    );
+                }
+                Err(error) => return Err(refused(error)),
+            }
+        }
         if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
             session.mode = mode;
         }
@@ -1149,6 +1295,20 @@ impl Bridge {
                         updates.push(SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
                             mode,
                         )));
+                    }
+                }
+                "session/permissionProfileChanged" => {
+                    if let Some(profile) = params
+                        .pointer("/permissionState/profileId")
+                        .and_then(Value::as_str)
+                    {
+                        session.permission_profile = Some(profile.to_string());
+                    }
+                    if let Some(axis) = params
+                        .pointer("/permissionState/axes/approval")
+                        .and_then(Value::as_str)
+                    {
+                        session.approval_axis = Some(axis.to_string());
                     }
                 }
                 "approval/updated" => {

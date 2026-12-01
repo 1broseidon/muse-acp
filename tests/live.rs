@@ -5,8 +5,8 @@
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionConfigKind,
-    SessionConfigOptionCategory, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    StopReason,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, StopReason,
 };
 use agent_client_protocol::{ByteStreams, Client};
 use std::process::Stdio;
@@ -238,5 +238,65 @@ async fn effort_changes_without_restart() {
                 && matches!(&o.kind, SessionConfigKind::Select(s) if s.current_value.0.as_ref() == "high")
         }))
     }));
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn the_catalogue_lists_wonder_as_default() {
+    if !require_muse() {
+        return;
+    }
+    let workspace =
+        std::env::temp_dir().join(format!("muse-acp-live-models-{}", std::process::id()));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut adapter = Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+        .args(["--", "--provider", "echo", "--no-session-log"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("muse-acp starts");
+    let stdin = adapter.stdin.take().unwrap();
+    let stdout = adapter.stdout.take().unwrap();
+
+    let conversation = Client.v1().connect_with(
+        ByteStreams::new(stdin.compat_write(), stdout.compat()),
+        async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(&workspace))
+                .block_task()
+                .await?;
+            let opts = session.config_options.expect("config options present");
+            let model = opts
+                .iter()
+                .find(|o| o.category == Some(SessionConfigOptionCategory::Model))
+                .expect("model option present");
+            let SessionConfigKind::Select(sel) = &model.kind else {
+                panic!("expected select");
+            };
+            let SessionConfigSelectOptions::Ungrouped(choices) = &sel.options else {
+                panic!("expected ungrouped choices");
+            };
+            assert!(
+                sel.current_value.0.contains("wonder"),
+                "expected wonder as default, got {}",
+                sel.current_value.0
+            );
+            assert!(
+                choices[0].name.starts_with("Muse Wonder"),
+                "expected friendly default label first, got {:?}",
+                choices[0].name
+            );
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), conversation)
+        .await
+        .expect("models test finished in time")
+        .expect("models test succeeded");
     let _ = std::fs::remove_dir_all(&workspace);
 }

@@ -56,18 +56,14 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Arguments passed to `muse serve` (excluding the `serve` subcommand itself).
-    pub(crate) fn serve_argv(&self) -> Vec<String> {
-        let mut argv = Vec::new();
-        for (key, value) in &self.settings {
-            argv.push("-c".to_string());
-            argv.push(format!("{key}={value}"));
-        }
-        if self.trust_workspace {
-            argv.push("--trust-workspace".to_string());
-        }
-        argv.extend(self.serve_args.iter().cloned());
-        argv
+    /// Builds the [`msp::ServeArgs`] passed to `muse serve`.
+    pub fn to_serve_args(&self) -> msp::ServeArgs {
+        msp::ServeArgs::new(
+            self.muse.clone(),
+            self.settings.clone(),
+            self.trust_workspace,
+            self.serve_args.clone(),
+        )
     }
 }
 
@@ -165,8 +161,11 @@ pub fn run(command: Command) -> ExitCode {
 }
 
 async fn run_serve(options: Options) -> ExitCode {
-    let serve_args = options.serve_argv();
-    let (mut child, msp, events) = match msp::spawn(&options.muse, &serve_args) {
+    let serve_args = options.to_serve_args();
+    let bridge_options = bridge::BridgeOptions {
+        disable_sandbox: serve_args.disable_sandbox(),
+    };
+    let (mut child, msp, events) = match msp::spawn(&serve_args) {
         Ok(started) => started,
         Err(error) => {
             eprintln!(
@@ -176,7 +175,13 @@ async fn run_serve(options: Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let served = bridge::serve(agent_client_protocol::Stdio::new(), msp, events).await;
+    let served = bridge::serve_with_options(
+        agent_client_protocol::Stdio::new(),
+        msp,
+        events,
+        bridge_options,
+    )
+    .await;
     // The bridge has dropped its end of the host's stdin, which is how
     // `muse serve` is told to shut down; it gets a moment to do so cleanly.
     if tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -287,6 +292,42 @@ mod tests {
         assert_eq!(parse_strs(&["-V"]), Ok(Command::Version));
         assert_eq!(parse_strs(&["--help"]), Ok(Command::Help));
         assert_eq!(parse_strs(&["-h"]), Ok(Command::Help));
+    }
+
+    #[test]
+    fn launch_settings_reach_muse_serve_as_separate_arguments() {
+        let Command::Serve(options) = parse_strs(&[
+            "--muse",
+            "/usr/local/bin/muse",
+            "-c",
+            "reasoning_effort=high",
+            "-c",
+            "model=muse-wonder-1.0",
+            "--trust-workspace",
+            "--",
+            "--disable-sandbox",
+            "--provider",
+            "echo",
+        ])
+        .unwrap() else {
+            panic!("expected Serve");
+        };
+        let serve = options.to_serve_args();
+        assert!(serve.disable_sandbox());
+        assert_eq!(
+            serve.command_args(),
+            vec![
+                "serve",
+                "-c",
+                "reasoning_effort=high",
+                "-c",
+                "model=muse-wonder-1.0",
+                "--trust-workspace",
+                "--disable-sandbox",
+                "--provider",
+                "echo",
+            ]
+        );
     }
 
     #[test]
