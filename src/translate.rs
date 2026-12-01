@@ -603,6 +603,109 @@ pub fn plan(params: &Value) -> Plan {
 }
 
 /// One model call's usage, added to the turn's running total.
+/// Maps an MSP `SubscriptionUsage` payload (`usage/changed` params or
+/// `usage/read.usage`) into the `_muse/planUsage` payload shape that Hotline
+/// reads into `PlanUsage`.
+pub fn plan_usage(raw: &Value) -> Option<Value> {
+    let mut windows = Vec::new();
+    if let Some(window) = raw.get("window")
+        && let Some(mapped) = map_window(window, None)
+    {
+        windows.push(mapped);
+    }
+    if let Some(weekly) = raw.get("weekly")
+        && let Some(mapped) = map_window(weekly, Some(("seven_day", 10_080)))
+    {
+        windows.push(mapped);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let at = raw
+        .get("observedAtMs")
+        .and_then(as_positive_i64)
+        .unwrap_or_else(now_ms);
+    let mut payload = json!({
+        "schema": 1,
+        "at": at,
+        "windows": windows,
+    });
+    let tier = str_field(raw, "tierName")
+        .or_else(|| str_field(raw, "tier"))
+        .filter(|name| name.chars().any(char::is_alphabetic));
+    if let Some(plan) = tier {
+        payload["plan"] = json!(plan);
+    }
+    Some(payload)
+}
+
+fn map_window(raw: &Value, fixed: Option<(&str, i64)>) -> Option<Value> {
+    let used_raw = raw.get("usedPercent").and_then(Value::as_f64)?;
+    if !used_raw.is_finite() {
+        return None;
+    }
+    let (kind, window_minutes) = match fixed {
+        Some((kind, minutes)) => (kind.to_string(), minutes),
+        None => {
+            let mins = raw
+                .get("windowDurationMins")
+                .and_then(as_positive_i64)
+                .unwrap_or(300);
+            (window_kind(mins), mins)
+        }
+    };
+    let status = if used_raw >= 100.0 {
+        "limited"
+    } else if used_raw >= 80.0 {
+        "warning"
+    } else {
+        "allowed"
+    };
+    let clamped = used_raw.clamp(0.0, 100.0);
+    let used_json = if clamped.fract() == 0.0 {
+        json!(clamped as i64)
+    } else {
+        json!(clamped)
+    };
+    let mut entry = json!({
+        "kind": kind,
+        "usedPercent": used_json,
+        "windowMinutes": window_minutes,
+        "status": status,
+    });
+    if let Some(resets_at) = raw.get("resetsAtMs").and_then(as_positive_i64) {
+        entry["resetsAt"] = json!(resets_at);
+    }
+    Some(entry)
+}
+
+fn window_kind(minutes: i64) -> String {
+    match minutes {
+        300 => "five_hour".to_string(),
+        10_080 => "seven_day".to_string(),
+        m if m >= 40_320 => "monthly".to_string(),
+        m if m % 60 == 0 => format!("{}h", m / 60),
+        m => format!("{m}m"),
+    }
+}
+
+fn as_positive_i64(value: &Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        (n > 0).then_some(n)
+    } else if let Some(n) = value.as_f64() {
+        (n.is_finite() && n > 0.0 && n <= i64::MAX as f64).then_some(n as i64)
+    } else {
+        None
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 pub fn add_usage(total: Option<Usage>, params: &Value) -> Option<Usage> {
     let usage = params.get("usage")?;
     let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
@@ -1005,6 +1108,45 @@ mod tests {
             turn_input(&prompt, Path::new("/work")),
             vec![json!({"type": "text", "text": "You are in a room.\n\nhello there"})]
         );
+    }
+
+    #[test]
+    fn a_muse_reading_maps_to_hotlines_plan() {
+        // Numeric tier omitted, missing windowDurationMins -> five_hour, 112% -> clamped 100 + limited.
+        let raw = json!({
+            "observedAtMs": 1_791_000_000_000_i64,
+            "tier": "1048576",
+            "window": {"usedPercent": 112, "resetsAtMs": 1_791_018_000_000_i64},
+            "weekly": {"usedPercent": 82, "resetsAtMs": 0}
+        });
+        let mapped = plan_usage(&raw).expect("plan payload");
+        assert_eq!(mapped["schema"], 1);
+        assert_eq!(mapped["at"], 1_791_000_000_000_i64);
+        assert!(mapped.get("plan").is_none());
+        assert_eq!(mapped["windows"][0]["kind"], "five_hour");
+        assert_eq!(mapped["windows"][0]["usedPercent"], 100);
+        assert_eq!(mapped["windows"][0]["windowMinutes"], 300);
+        assert_eq!(mapped["windows"][0]["resetsAt"], 1_791_018_000_000_i64);
+        assert_eq!(mapped["windows"][0]["status"], "limited");
+        assert_eq!(mapped["windows"][1]["kind"], "seven_day");
+        assert_eq!(mapped["windows"][1]["usedPercent"], 82);
+        assert_eq!(mapped["windows"][1]["windowMinutes"], 10_080);
+        assert!(mapped["windows"][1].get("resetsAt").is_none());
+        assert_eq!(mapped["windows"][1]["status"], "warning");
+
+        // Alphabetic tier kept verbatim.
+        let named = plan_usage(&json!({
+            "observedAtMs": 1_791_000_000_000_i64,
+            "tier": "pro",
+            "window": {"usedPercent": 12, "resetsAtMs": 1_791_018_000_000_i64, "windowDurationMins": 300},
+            "weekly": {"usedPercent": 3, "resetsAtMs": 1_791_600_000_000_i64}
+        }))
+        .expect("named plan payload");
+        assert_eq!(named["plan"], "pro");
+        assert_eq!(named["windows"][0]["status"], "allowed");
+
+        // No windows -> None.
+        assert!(plan_usage(&json!({})).is_none());
     }
 
     #[test]

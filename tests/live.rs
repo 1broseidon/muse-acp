@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::{
     SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, StopReason,
 };
-use agent_client_protocol::{ByteStreams, Client};
+use agent_client_protocol::{ByteStreams, Client, UntypedMessage};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -299,4 +299,108 @@ async fn the_catalogue_lists_wonder_as_default() {
         .expect("models test finished in time")
         .expect("models test succeeded");
     let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn context_usage_is_forwarded() {
+    if !require_muse() {
+        return;
+    }
+    let workspace =
+        std::env::temp_dir().join(format!("muse-acp-live-context-{}", std::process::id()));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut adapter = Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+        .args(["--", "--provider", "echo", "--no-session-log"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("muse-acp starts");
+    let stdin = adapter.stdin.take().unwrap();
+    let stdout = adapter.stdout.take().unwrap();
+
+    let usage_updates = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    let seen_usage = usage_updates.clone();
+    let conversation = Client
+        .v1()
+        .on_receive_notification(
+            move |notification: SessionNotification, _cx| {
+                let seen_usage = seen_usage.clone();
+                async move {
+                    if let SessionUpdate::UsageUpdate(usage) = notification.update {
+                        assert!(usage.cost.is_none());
+                        seen_usage.lock().unwrap().push((usage.used, usage.size));
+                    }
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(
+            ByteStreams::new(stdin.compat_write(), stdout.compat()),
+            async |cx| {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = cx
+                    .send_request(NewSessionRequest::new(&workspace))
+                    .block_task()
+                    .await?;
+                let answer = cx
+                    .send_request(PromptRequest::new(
+                        session.session_id,
+                        vec![ContentBlock::from("hello context")],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(answer.stop_reason, StopReason::EndTurn);
+                Ok(())
+            },
+        );
+    tokio::time::timeout(Duration::from_secs(30), conversation)
+        .await
+        .expect("context test finished in time")
+        .expect("context test succeeded");
+    let updates = usage_updates.lock().unwrap();
+    assert!(
+        updates.iter().any(|(_, size)| *size > 0),
+        "expected at least one usage_update with non-zero context window, got {updates:?}"
+    );
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn plan_usage_read_on_a_fresh_host_is_empty() {
+    if !require_muse() {
+        return;
+    }
+    let mut adapter = Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+        .args(["--", "--provider", "echo", "--no-session-log"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("muse-acp starts");
+    let stdin = adapter.stdin.take().unwrap();
+    let stdout = adapter.stdout.take().unwrap();
+
+    let conversation = Client.v1().connect_with(
+        ByteStreams::new(stdin.compat_write(), stdout.compat()),
+        async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let req = UntypedMessage::new("_muse/planUsage", serde_json::json!({}))?;
+            let resp: serde_json::Value = cx.send_request(req).block_task().await?;
+            assert_eq!(resp["planUsage"], serde_json::Value::Null);
+            assert_eq!(resp["reason"], "notObservedYet");
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), conversation)
+        .await
+        .expect("plan read test finished in time")
+        .expect("plan read test succeeded");
 }

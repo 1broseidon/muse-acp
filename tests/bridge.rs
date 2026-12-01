@@ -977,6 +977,66 @@ async fn ask_first_sends_the_ask_me_profile() {
     assert_eq!(prof_sets[1]["profileId"], ":ask-me");
 }
 
+#[tokio::test]
+async fn usage_changed_reaches_every_session_as_a_usage_update() {
+    let seen = with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let answer = cx
+            .send_request(PromptRequest::new(
+                session.clone(),
+                vec![ContentBlock::from("plan")],
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(answer.stop_reason, StopReason::EndTurn);
+
+        // Subsequent `_muse/planUsage` returns the cached reading without hitting `usage/read`.
+        let req = UntypedMessage::new("_muse/planUsage", json!({"sessionId": session}))?;
+        let resp: Value = cx.send_request(req).block_task().await?;
+        assert_eq!(resp["planUsage"]["schema"], 1);
+        assert_eq!(resp["planUsage"]["plan"], "pro");
+        assert_eq!(resp["planUsage"]["windows"][0]["kind"], "five_hour");
+        assert_eq!(resp["planUsage"]["windows"][0]["usedPercent"], 12);
+        assert_eq!(resp["planUsage"]["windows"][1]["kind"], "seven_day");
+        assert_eq!(resp["planUsage"]["windows"][1]["usedPercent"], 3);
+        Ok(())
+    })
+    .await;
+    let updates = seen.updates.lock().unwrap();
+    let with_plan = updates
+        .iter()
+        .find_map(|u| match u {
+            SessionUpdate::UsageUpdate(usage) => {
+                assert!(
+                    usage.cost.is_none(),
+                    "cost must never be set on usage_update"
+                );
+                let plan = usage.meta.as_ref()?.get("_muse/planUsage")?;
+                Some((usage.used, usage.size, plan.clone()))
+            }
+            _ => None,
+        })
+        .expect("usage_update with _muse/planUsage");
+    assert_eq!(with_plan.0, 42);
+    assert_eq!(with_plan.1, 1_007_997);
+    assert_eq!(with_plan.2["plan"], "pro");
+    assert!(seen.asked("usage/read").is_empty());
+}
+
+#[tokio::test]
+async fn a_plan_read_before_any_turn_says_not_observed_yet() {
+    let seen = with_agent(async |cx, _| {
+        let _session = open(&cx).await;
+        let req = UntypedMessage::new("_muse/planUsage", json!({}))?;
+        let resp: Value = cx.send_request(req).block_task().await?;
+        assert_eq!(resp["planUsage"], Value::Null);
+        assert_eq!(resp["reason"], "notObservedYet");
+        Ok(())
+    })
+    .await;
+    assert_eq!(seen.asked("usage/read").len(), 1);
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -1218,6 +1278,32 @@ async fn fake_muse(
                         )
                         .await;
                     }
+                    "plan" => {
+                        notify(
+                            &mut write,
+                            "session/contextUsage",
+                            json!({"sessionId": session, "windowTokens": 1_007_997, "usedTokens": 42, "pressure": "normal"}),
+                        )
+                        .await;
+                        notify(
+                            &mut write,
+                            "usage/changed",
+                            json!({
+                                "observedAtMs": 1_791_000_000_000_i64,
+                                "tier": "pro",
+                                "window": {"usedPercent": 12, "resetsAtMs": 1_791_018_000_000_i64, "windowDurationMins": 300},
+                                "weekly": {"usedPercent": 3, "resetsAtMs": 1_791_600_000_000_i64}
+                            }),
+                        )
+                        .await;
+                        complete(
+                            &mut write,
+                            &session,
+                            &turn,
+                            json!({"terminal": "completed"}),
+                        )
+                        .await;
+                    }
                     other => panic!("no scenario for {other:?}"),
                 }
             }
@@ -1379,6 +1465,9 @@ async fn fake_muse(
                     )
                     .await;
                 }
+            }
+            "usage/read" => {
+                answer(&mut write, &id, json!({})).await;
             }
             "initialized" => {}
             other => panic!("the fake host has no answer for {other}"),

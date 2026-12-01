@@ -20,7 +20,7 @@ use agent_client_protocol::v1::schema::{
     SessionCapabilities, SessionConfigOption, SessionModeState, SessionNotification,
     SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    Usage,
+    Usage, UsageUpdate,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, JsonRpcRequest, JsonRpcResponse};
@@ -34,6 +34,8 @@ use tokio::sync::{mpsc, oneshot};
 
 /// The auth method id a client runs as `muse-acp login`.
 pub const LOGIN_METHOD: &str = "muse-login";
+/// `_meta` key and extension method name for Muse plan usage.
+pub const PLAN_USAGE_METHOD: &str = "_muse/planUsage";
 /// Minimum Muse Code version supported by this adapter.
 pub const MIN_MUSE: &str = "1.4.25";
 /// Muse Code version this adapter was tested against.
@@ -55,8 +57,6 @@ const IGNORED_NOTIFICATIONS: &[&str] = &[
     "approval/reviewing",
     "userInput/requested",
     "userInput/settled",
-    "session/contextUsage",
-    "usage/changed",
     "session/permissionProfileChanged",
     "session/listChanged",
     "account/changed",
@@ -99,6 +99,7 @@ pub async fn serve_with_options(
         granted: Mutex::default(),
         host: Mutex::default(),
         warned: Mutex::default(),
+        last_plan: Mutex::default(),
         sessions: Mutex::default(),
     });
     let router = bridge.clone();
@@ -180,6 +181,16 @@ pub async fn serve_with_options(
         .on_receive_request(
             {
                 let bridge = bridge.clone();
+                move |request: PlanUsageRequest, responder: Responder<PlanUsageResponse>, _cx| {
+                    let bridge = bridge.clone();
+                    async move { responder.respond_with_result(bridge.plan_usage(request).await) }
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
                 move |request: SetSessionModeRequest, responder: Responder<SetSessionModeResponse>, _cx| {
                     let bridge = bridge.clone();
                     async move { responder.respond_with_result(bridge.set_mode(request).await) }
@@ -249,6 +260,22 @@ struct HostInfo {
     ephemeral: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_muse/planUsage", response = PlanUsageResponse)]
+#[serde(rename_all = "camelCase")]
+struct PlanUsageRequest {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+struct PlanUsageResponse {
+    plan_usage: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
 struct Bridge {
     msp: Msp,
     options: BridgeOptions,
@@ -258,6 +285,8 @@ struct Bridge {
     host: Mutex<HostInfo>,
     /// Keys of one-time warnings already written to stderr.
     warned: Mutex<HashSet<String>>,
+    /// Most recent mapped `_muse/planUsage` reading observed from `usage/changed` or `usage/read`.
+    last_plan: Mutex<Option<Value>>,
     sessions: Mutex<HashMap<String, Session>>,
 }
 
@@ -284,6 +313,8 @@ struct Session {
     model: Option<String>,
     effort: Option<String>,
     catalog: Vec<Model>,
+    /// Last reported `(usedTokens, windowTokens)` from `session/contextUsage`.
+    context: Option<(u64, u64)>,
     transcript: Transcript,
     /// The turn Muse is running, from `turn/started` to `turn/completed`.
     running: Option<String>,
@@ -944,6 +975,46 @@ impl Bridge {
         }
     }
 
+    async fn plan_usage(&self, _request: PlanUsageRequest) -> Result<PlanUsageResponse, Error> {
+        if !lock(&self.host).experimental_api {
+            return Ok(PlanUsageResponse {
+                plan_usage: None,
+                reason: Some("unsupported".to_string()),
+            });
+        }
+        if let Some(plan) = lock(&self.last_plan).clone() {
+            return Ok(PlanUsageResponse {
+                plan_usage: Some(plan),
+                reason: None,
+            });
+        }
+        match self
+            .msp
+            .request_within("usage/read", json!({}), TIMEOUT_QUERY)
+            .await
+        {
+            Ok(result) => {
+                let mapped = result.get("usage").and_then(translate::plan_usage);
+                if let Some(plan) = mapped {
+                    *lock(&self.last_plan) = Some(plan.clone());
+                    Ok(PlanUsageResponse {
+                        plan_usage: Some(plan),
+                        reason: None,
+                    })
+                } else {
+                    Ok(PlanUsageResponse {
+                        plan_usage: None,
+                        reason: Some("notObservedYet".to_string()),
+                    })
+                }
+            }
+            Err(_) => Ok(PlanUsageResponse {
+                plan_usage: None,
+                reason: Some("notObservedYet".to_string()),
+            }),
+        }
+    }
+
     async fn cancel(self: &Arc<Self>, session_id: &str) {
         let target = lock(&self.sessions).get(session_id).and_then(|session| {
             session
@@ -1188,6 +1259,23 @@ impl Bridge {
     }
 
     fn notice(self: &Arc<Self>, cx: &ConnectionTo<Client>, method: &str, params: &Value) {
+        if method == "usage/changed" {
+            if let Some(plan) = translate::plan_usage(params) {
+                *lock(&self.last_plan) = Some(plan.clone());
+                let targets: Vec<(String, u64, u64)> = lock(&self.sessions)
+                    .iter()
+                    .filter_map(|(sid, session)| {
+                        session
+                            .context
+                            .map(|(used, size)| (sid.clone(), used, size))
+                    })
+                    .collect();
+                for (sid, used, size) in targets {
+                    send(cx, &sid, usage_update_with_plan(used, size, Some(&plan)));
+                }
+            }
+            return;
+        }
         let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
             if !IGNORED_NOTIFICATIONS.contains(&method) {
                 self.warn_once(
@@ -1261,6 +1349,16 @@ impl Bridge {
                         text("turnId").and_then(|turn| session.waiting.get_mut(&turn))
                     {
                         waiter.usage = translate::add_usage(waiter.usage.take(), params);
+                    }
+                }
+                "session/contextUsage" => {
+                    if let (Some(used), Some(size)) = (
+                        params.get("usedTokens").and_then(Value::as_u64),
+                        params.get("windowTokens").and_then(Value::as_u64),
+                    ) {
+                        session.context = Some((used, size));
+                        let plan = lock(&self.last_plan).clone();
+                        updates.push(usage_update_with_plan(used, size, plan.as_ref()));
                     }
                 }
                 "session/todoListChanged" => {
@@ -1503,6 +1601,16 @@ fn workspace_roots(cwd: &Path, additional: &[PathBuf]) -> Vec<String> {
         .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
         .map(|path| path.display().to_string())
         .collect()
+}
+
+fn usage_update_with_plan(used: u64, size: u64, plan: Option<&Value>) -> SessionUpdate {
+    let mut update = UsageUpdate::new(used, size);
+    if let Some(plan) = plan {
+        let mut meta = serde_json::Map::new();
+        meta.insert(PLAN_USAGE_METHOD.to_string(), plan.clone());
+        update = update.meta(meta);
+    }
+    SessionUpdate::UsageUpdate(update)
 }
 
 fn send(cx: &ConnectionTo<Client>, session_id: &str, update: SessionUpdate) {
