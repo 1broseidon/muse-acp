@@ -27,8 +27,9 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, JsonRpcRequest, JsonRpcResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -104,6 +105,7 @@ pub async fn serve_with_options(
         host: Mutex::default(),
         warned: Mutex::default(),
         last_plan: Mutex::default(),
+        next_placeholder: AtomicU64::new(0),
         sessions: Mutex::default(),
     });
     let router = bridge.clone();
@@ -263,10 +265,15 @@ pub async fn serve_with_options(
                       responder: Responder<SetSessionModeResponse>,
                       cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
+                    let ticket = bridge.enqueue_session(&request.session_id.0);
                     async move {
-                        cx.spawn(async move {
-                            responder.respond_with_result(bridge.set_mode(request).await)
-                        })
+                        match ticket {
+                            Ok(ticket) => cx.spawn(async move {
+                                responder
+                                    .respond_with_result(bridge.set_mode(request, ticket).await)
+                            }),
+                            Err(error) => responder.respond_with_result(Err(error)),
+                        }
                     }
                 }
             },
@@ -279,10 +286,15 @@ pub async fn serve_with_options(
                       responder: Responder<SetSessionConfigOptionResponse>,
                       cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
+                    let ticket = bridge.enqueue_session(&request.session_id.0);
                     async move {
-                        cx.spawn(async move {
-                            responder.respond_with_result(bridge.set_config(request).await)
-                        })
+                        match ticket {
+                            Ok(ticket) => cx.spawn(async move {
+                                responder
+                                    .respond_with_result(bridge.set_config(request, ticket).await)
+                            }),
+                            Err(error) => responder.respond_with_result(Err(error)),
+                        }
                     }
                 }
             },
@@ -373,7 +385,72 @@ struct Bridge {
     warned: Mutex<HashSet<String>>,
     /// Most recent mapped `_muse/planUsage` reading observed from `usage/changed` or `usage/read`.
     last_plan: Mutex<Option<Value>>,
+    next_placeholder: AtomicU64,
     sessions: Mutex<HashMap<String, Session>>,
+}
+
+/// Per-session FIFO serializer so mode/config changes and prompt submissions
+/// reach Muse in the exact order ACP delivered them.
+#[derive(Default)]
+struct GateState {
+    next_id: u64,
+    held: Option<u64>,
+    queue: VecDeque<(u64, oneshot::Sender<()>)>,
+}
+
+struct GateTicket {
+    state: Arc<Mutex<GateState>>,
+    id: u64,
+    ready: Option<oneshot::Receiver<()>>,
+}
+
+impl GateTicket {
+    fn enqueue(state: &Arc<Mutex<GateState>>) -> Self {
+        let mut guard = lock(state);
+        let id = guard.next_id;
+        guard.next_id = id.wrapping_add(1);
+        if guard.held.is_none() {
+            guard.held = Some(id);
+            Self {
+                state: state.clone(),
+                id,
+                ready: None,
+            }
+        } else {
+            let (tx, rx) = oneshot::channel();
+            guard.queue.push_back((id, tx));
+            Self {
+                state: state.clone(),
+                id,
+                ready: Some(rx),
+            }
+        }
+    }
+
+    async fn wait_turn(&mut self) {
+        if let Some(rx) = &mut self.ready {
+            let _ = rx.await;
+            self.ready = None;
+        }
+    }
+}
+
+impl Drop for GateTicket {
+    fn drop(&mut self) {
+        let mut guard = lock(&self.state);
+        if guard.held == Some(self.id) {
+            guard.held = None;
+            while let Some((next_id, tx)) = guard.queue.pop_front() {
+                if tx.send(()).is_ok() {
+                    guard.held = Some(next_id);
+                    break;
+                }
+            }
+        } else {
+            // Cancelled while still queued: remove without letting later tickets bypass the holder.
+            guard.queue.retain(|(queued_id, _)| *queued_id != self.id);
+        }
+    }
 }
 
 /// What a session was opened with, kept so Muse can be handed it again when
@@ -389,6 +466,9 @@ struct Opening {
 
 #[derive(Default)]
 struct Session {
+    /// Non-None only while a `load`/`resume`/`new` placeholder is still being opened.
+    placeholder: Option<u64>,
+    gate: Arc<Mutex<GateState>>,
     opening: Opening,
     /// Whether the next turn must carry the workspace roots. A resumed
     /// session cannot be given them any earlier: `session/resume` takes none.
@@ -410,6 +490,10 @@ struct Session {
     /// Turns whose stop timed out; late item notifications for them are dropped.
     abandoned: HashSet<String>,
     unprompted: HashSet<String>,
+    /// Completions and token usage observed before an unacknowledged `turn/start`
+    /// revealed its server-assigned `turnId`.
+    early_completed: HashMap<String, Ended>,
+    early_usage: HashMap<String, Usage>,
     /// Maps seen item ids to the turn id that produced them, for dropping late deltas.
     item_turns: HashMap<String, String>,
     /// Approvals still open, by id, as last presented; and the stages already
@@ -419,7 +503,8 @@ struct Session {
 }
 
 impl Session {
-    /// Drops per-turn tracking state once `turn/completed` arrives (C6).
+    /// Drops per-turn tracking state once `turn/completed` arrives (C6),
+    /// keeping open/backgrounded tool calls until their late `item/completed`.
     fn finish_turn(&mut self, turn: &str) -> bool {
         if self.running.as_deref() == Some(turn) {
             self.running = None;
@@ -428,7 +513,9 @@ impl Session {
         let finished_items: Vec<String> = self
             .item_turns
             .iter()
-            .filter(|(_, item_turn)| item_turn.as_str() == turn)
+            .filter(|(item_id, item_turn)| {
+                item_turn.as_str() == turn && !self.transcript.is_open_tool(item_id)
+            })
             .map(|(item_id, _)| item_id.clone())
             .collect();
         for item_id in finished_items {
@@ -449,8 +536,16 @@ impl Session {
         self.item_turns.clear();
         self.abandoned.clear();
         self.unprompted.clear();
+        self.early_completed.clear();
+        self.early_usage.clear();
         self.approvals.clear();
         self.asked.clear();
+    }
+
+    fn has_unacked_waiter(&self) -> bool {
+        self.waiting
+            .values()
+            .any(|waiter| waiter.submitted && !waiter.acked)
     }
 
     fn oldest_waiter_turn(&self) -> Option<String> {
@@ -490,17 +585,16 @@ struct Waiter {
     usage: Option<Usage>,
     order: u64,
     submitted: bool,
+    acked: bool,
     cancelled: bool,
 }
 
 struct PreparedPrompt {
     session_id: String,
     command: String,
-    opening: Opening,
-    roots_pending: bool,
-    mode: String,
     prompt: Vec<ContentBlock>,
     ended: oneshot::Receiver<Ended>,
+    ticket: GateTicket,
 }
 
 struct AdoptedSession {
@@ -828,15 +922,15 @@ impl Bridge {
             &request.additional_directories,
             &request.mcp_servers,
         )?;
-        let pre_inserted = self.begin_reopen(&session_id, opening.clone())?;
+        let placeholder = self.begin_reopen(&session_id, opening.clone())?;
         let resumed = match self
             .resume(&session_id, opening.config.clone(), true, None)
             .await
         {
             Ok(resumed) => resumed,
             Err(error) => {
-                if pre_inserted {
-                    self.remove_if_idle(&session_id);
+                if let Some(token) = placeholder {
+                    self.remove_placeholder(&session_id, token);
                 }
                 return Err(error);
             }
@@ -858,8 +952,8 @@ impl Bridge {
         let adopted = match self.adopt(session, "session/resume", opening, true).await {
             Ok(adopted) => adopted,
             Err(error) => {
-                if pre_inserted {
-                    self.remove_if_idle(&session_id);
+                if let Some(token) = placeholder {
+                    self.remove_placeholder(&session_id, token);
                 }
                 return Err(error);
             }
@@ -886,15 +980,15 @@ impl Bridge {
             &request.additional_directories,
             &request.mcp_servers,
         )?;
-        let pre_inserted = self.begin_reopen(&session_id, opening.clone())?;
+        let placeholder = self.begin_reopen(&session_id, opening.clone())?;
         let resumed = match self
             .resume(&session_id, opening.config.clone(), false, None)
             .await
         {
             Ok(resumed) => resumed,
             Err(error) => {
-                if pre_inserted {
-                    self.remove_if_idle(&session_id);
+                if let Some(token) = placeholder {
+                    self.remove_placeholder(&session_id, token);
                 }
                 return Err(error);
             }
@@ -903,8 +997,8 @@ impl Bridge {
         let adopted = match self.adopt(session, "session/resume", opening, true).await {
             Ok(adopted) => adopted,
             Err(error) => {
-                if pre_inserted {
-                    self.remove_if_idle(&session_id);
+                if let Some(token) = placeholder {
+                    self.remove_placeholder(&session_id, token);
                 }
                 return Err(error);
             }
@@ -920,8 +1014,8 @@ impl Bridge {
 
     /// Guards against clobbering an in-flight prompt (C8) and pre-registers an
     /// unloaded session before `session/resume` so re-issued approvals are never
-    /// dropped (C1). Returns true if a placeholder entry was inserted here.
-    fn begin_reopen(&self, session_id: &str, opening: Opening) -> Result<bool, Error> {
+    /// dropped (C1). Returns a placeholder token only if inserted here.
+    fn begin_reopen(&self, session_id: &str, opening: Opening) -> Result<Option<u64>, Error> {
         let mut sessions = lock(&self.sessions);
         if let Some(existing) = sessions.get(session_id) {
             if !existing.waiting.is_empty() {
@@ -929,24 +1023,26 @@ impl Bridge {
                     "session {session_id} already has a prompt running"
                 ))));
             }
-            return Ok(false);
+            return Ok(None);
         }
+        let token = self.next_placeholder.fetch_add(1, Ordering::Relaxed) + 1;
         sessions.insert(
             session_id.to_string(),
             Session {
+                placeholder: Some(token),
                 opening,
                 roots_pending: true,
                 ..Session::default()
             },
         );
-        Ok(true)
+        Ok(Some(token))
     }
 
-    fn remove_if_idle(&self, session_id: &str) {
+    fn remove_placeholder(&self, session_id: &str, token: u64) {
         let mut sessions = lock(&self.sessions);
         if sessions
             .get(session_id)
-            .is_some_and(|session| session.waiting.is_empty())
+            .is_some_and(|session| session.placeholder == Some(token))
         {
             sessions.remove(session_id);
         }
@@ -1120,7 +1216,7 @@ impl Bridge {
         // Register/update the session BEFORE awaiting model/list and account/read
         // so approvals Muse re-issues right after session/resume are never dropped (C1),
         // and preserve any live waiters/approvals if the session already existed (C8).
-        let inserted_here = {
+        let inserted_token = {
             let mut sessions = lock(&self.sessions);
             if let Some(existing) = sessions.get_mut(&id) {
                 existing.opening = opening;
@@ -1132,11 +1228,13 @@ impl Bridge {
                 if existing.running.is_none() {
                     existing.running = running;
                 }
-                false
+                None
             } else {
+                let token = self.next_placeholder.fetch_add(1, Ordering::Relaxed) + 1;
                 sessions.insert(
                     id.clone(),
                     Session {
+                        placeholder: Some(token),
                         opening,
                         roots_pending,
                         mode: mode.clone(),
@@ -1148,7 +1246,7 @@ impl Bridge {
                         ..Session::default()
                     },
                 );
-                true
+                Some(token)
             }
         };
 
@@ -1171,14 +1269,14 @@ impl Bridge {
             && let Some(account) = self.read_account().await
         {
             if account.is_logged_out() {
-                if inserted_here {
-                    self.remove_if_idle(&id);
+                if let Some(token) = inserted_token {
+                    self.remove_placeholder(&id, token);
                 }
                 return Err(auth_required_error());
             }
             if model_list_ok && catalog.is_empty() {
-                if inserted_here {
-                    self.remove_if_idle(&id);
+                if let Some(token) = inserted_token {
+                    self.remove_placeholder(&id, token);
                 }
                 return Err(Error::new(
                     -32603,
@@ -1189,6 +1287,7 @@ impl Bridge {
         let modes = translate::modes(&mode);
         let options = translate::config_options(&catalog, model.as_deref(), None);
         if let Some(stored) = lock(&self.sessions).get_mut(&id) {
+            stored.placeholder = None;
             stored.catalog = catalog;
         }
         Ok(AdoptedSession {
@@ -1230,6 +1329,16 @@ impl Bridge {
         })
     }
 
+    /// Takes a per-session FIFO ticket synchronously in the dispatch callback.
+    fn enqueue_session(&self, session_id: &str) -> Result<GateTicket, Error> {
+        let sessions = lock(&self.sessions);
+        let session = sessions
+            .get(session_id)
+            .filter(|s| s.placeholder.is_none())
+            .ok_or_else(|| unknown_session(session_id))?;
+        Ok(GateTicket::enqueue(&session.gate))
+    }
+
     /// Validates a prompt and registers its waiter synchronously before the
     /// prompt task is spawned so a cancel on the next frame is never lost.
     fn begin_prompt(&self, request: PromptRequest) -> Result<PreparedPrompt, Error> {
@@ -1240,10 +1349,9 @@ impl Bridge {
         let mut sessions = lock(&self.sessions);
         let session = sessions
             .get_mut(&session_id)
+            .filter(|s| s.placeholder.is_none())
             .ok_or_else(|| unknown_session(&session_id))?;
-        let opening = session.opening.clone();
-        let roots_pending = session.roots_pending;
-        let mode = session.mode.clone();
+        let ticket = GateTicket::enqueue(&session.gate);
         let command = command_id();
         let (done, ended) = oneshot::channel();
         let order = session.next_waiter_order;
@@ -1255,17 +1363,16 @@ impl Bridge {
                 usage: None,
                 order,
                 submitted: false,
+                acked: false,
                 cancelled: false,
             },
         );
         Ok(PreparedPrompt {
             session_id,
             command,
-            opening,
-            roots_pending,
-            mode,
             prompt: request.prompt,
             ended,
+            ticket,
         })
     }
 
@@ -1276,14 +1383,36 @@ impl Bridge {
         let PreparedPrompt {
             session_id,
             mut command,
-            opening,
-            roots_pending,
-            mode,
             prompt,
-            ended,
+            mut ended,
+            mut ticket,
         } = prepared;
+        // Wait for any earlier per-session mode/config changes or prompt submits
+        // while staying immediately cancellable.
+        tokio::select! {
+            () = ticket.wait_turn() => {}
+            ended_res = &mut ended => {
+                drop(ticket);
+                return self.finish_ended(&session_id, ended_res).await;
+            }
+        }
+        let snapshot = {
+            let sessions = lock(&self.sessions);
+            sessions.get(&session_id).map(|session| {
+                (
+                    session.opening.clone(),
+                    session.roots_pending,
+                    session.mode.clone(),
+                )
+            })
+        };
+        let Some((opening, roots_pending, mut mode)) = snapshot else {
+            drop(ticket);
+            return self.finish_ended(&session_id, ended.await).await;
+        };
         if !self.mark_submitted(&session_id, &command) {
-            return Ok(PromptResponse::new(StopReason::Cancelled));
+            drop(ticket);
+            return self.finish_ended(&session_id, ended.await).await;
         }
         let input = translate::turn_input(&prompt, &opening.cwd);
         let mut params = json!({
@@ -1295,10 +1424,29 @@ impl Bridge {
         if roots_pending {
             params["workspaceRoots"] = json!(opening.roots);
         }
-        let mut started = self
-            .msp
-            .request_within("turn/start", params.clone(), TIMEOUT_TURN_SUBMIT)
-            .await;
+        let mut started = {
+            let bridge = self.clone();
+            let req_params = params.clone();
+            let mut start_fut = Box::pin(async move {
+                bridge
+                    .msp
+                    .request_within("turn/start", req_params, TIMEOUT_TURN_SUBMIT)
+                    .await
+            });
+            tokio::select! {
+                res = &mut start_fut => res,
+                ended_res = &mut ended => {
+                    drop(ticket);
+                    self.spawn_detached_turn_start(
+                        session_id.clone(),
+                        command.clone(),
+                        matches!(ended_res, Ok(Ended::Cancelled)),
+                        start_fut,
+                    );
+                    return self.finish_ended(&session_id, ended_res).await;
+                }
+            }
+        };
         // Muse unloads a session that sits idle; the conversation is still on
         // disk, so it is reopened with what it was opened with and the turn
         // asked for again. The new command id keeps any record Muse kept of
@@ -1306,29 +1454,65 @@ impl Bridge {
         if matches!(&started, Err(error) if error.kind() == Some("sessionNotLoaded")) {
             let retry = command_id();
             if !self.prepare_resume_retry(&session_id, &command, &retry) {
-                return Ok(PromptResponse::new(StopReason::Cancelled));
+                drop(ticket);
+                return self.finish_ended(&session_id, ended.await).await;
             }
             command = retry;
             params["commandId"] = json!(command);
             params["workspaceRoots"] = json!(opening.roots);
-            if let Err(error) = self
-                .resume(&session_id, opening.config, false, Some(&mode))
-                .await
+            if let Some(current_mode) = lock(&self.sessions)
+                .get(&session_id)
+                .map(|s| s.mode.clone())
             {
+                mode = current_mode;
+            }
+            let resume_res = {
+                let mut resume_fut =
+                    Box::pin(self.resume(&session_id, opening.config, false, Some(&mode)));
+                tokio::select! {
+                    res = &mut resume_fut => res,
+                    ended_res = &mut ended => {
+                        drop(ticket);
+                        return self.finish_ended(&session_id, ended_res).await;
+                    }
+                }
+            };
+            if let Err(error) = resume_res {
                 let was_cancelled = self.forget_waiter(&session_id, &command);
+                drop(ticket);
                 if was_cancelled {
                     return Ok(PromptResponse::new(StopReason::Cancelled));
                 }
                 return Err(error);
             }
             if !self.mark_submitted(&session_id, &command) {
-                return Ok(PromptResponse::new(StopReason::Cancelled));
+                drop(ticket);
+                return self.finish_ended(&session_id, ended.await).await;
             }
-            started = self
-                .msp
-                .request_within("turn/start", params, TIMEOUT_TURN_SUBMIT)
-                .await;
+            let bridge = self.clone();
+            let mut start_fut = Box::pin(async move {
+                bridge
+                    .msp
+                    .request_within("turn/start", params, TIMEOUT_TURN_SUBMIT)
+                    .await
+            });
+            started = tokio::select! {
+                res = &mut start_fut => res,
+                ended_res = &mut ended => {
+                    drop(ticket);
+                    self.spawn_detached_turn_start(
+                        session_id.clone(),
+                        command.clone(),
+                        matches!(ended_res, Ok(Ended::Cancelled)),
+                        start_fut,
+                    );
+                    return self.finish_ended(&session_id, ended_res).await;
+                }
+            };
         }
+        // Release the per-session gate once turn submission has settled so
+        // subsequent settings or queued prompts are not blocked by turn execution.
+        drop(ticket);
         match started {
             Ok(result) => {
                 let turn = match result.get("turnId").and_then(Value::as_str) {
@@ -1354,13 +1538,30 @@ impl Bridge {
                             session.unprompted.remove(&turn);
                             session.waiting.insert(turn.clone(), waiter);
                         }
-                        match session.waiting.get(&turn) {
-                            Some(waiter) => waiter.cancelled,
-                            None => {
-                                // Already abandoned by the 10s cancel timer while turn/start was in flight.
-                                session.abandoned.insert(turn.clone());
-                                true
+                        if let Some(early_usage) = session.early_usage.remove(&turn)
+                            && let Some(waiter) = session.waiting.get_mut(&turn)
+                            && waiter.usage.is_none()
+                        {
+                            waiter.usage = Some(early_usage);
+                        }
+                        if let Some(early_end) = session.early_completed.remove(&turn) {
+                            session.unprompted.remove(&turn);
+                            if let Some(waiter) = session.waiting.remove(&turn) {
+                                let _ = waiter.done.send(early_end);
                             }
+                            false
+                        } else if let Some(waiter) = session.waiting.get_mut(&turn) {
+                            waiter.acked = true;
+                            waiter.cancelled
+                        } else if session.abandoned.contains(&command)
+                            || session.abandoned.contains(&turn)
+                        {
+                            // Already abandoned by the 10s cancel timer while turn/start was in flight.
+                            session.abandoned.insert(turn.clone());
+                            true
+                        } else {
+                            // Fast turn already completed before turn/start's ack was handled.
+                            false
                         }
                     } else {
                         false
@@ -1380,10 +1581,9 @@ impl Bridge {
                 let was_cancelled = {
                     let mut sessions = lock(&self.sessions);
                     if let Some(session) = sessions.get_mut(&session_id) {
-                        let cancelled = session
-                            .waiting
-                            .remove(&command)
-                            .is_none_or(|waiter| waiter.cancelled);
+                        let removed = session.waiting.remove(&command);
+                        let cancelled = removed.as_ref().is_some_and(|w| w.cancelled)
+                            || (removed.is_none() && session.abandoned.contains(&command));
                         if timed_out {
                             session.abandoned.insert(command.clone());
                         }
@@ -1400,13 +1600,71 @@ impl Bridge {
                         bridge.interrupt_turn(&sid, &cmd).await;
                     });
                 }
-                if was_cancelled && !timed_out {
+                if was_cancelled {
                     return Ok(PromptResponse::new(StopReason::Cancelled));
                 }
                 return Err(refused(error));
             }
         }
-        match ended.await {
+        self.finish_ended(&session_id, ended.await).await
+    }
+
+    fn spawn_detached_turn_start<F>(
+        self: &Arc<Self>,
+        session_id: String,
+        command: String,
+        cancelled: bool,
+        start_fut: F,
+    ) where
+        F: std::future::Future<Output = Result<Value, RpcError>> + Send + 'static,
+    {
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            match start_fut.await {
+                Ok(result) => {
+                    let turn = result
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| command.clone());
+                    let should_interrupt = {
+                        let mut sessions = lock(&bridge.sessions);
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            session.roots_pending = false;
+                            if cancelled
+                                || session.abandoned.contains(&command)
+                                || session.abandoned.contains(&turn)
+                            {
+                                session.abandoned.insert(turn.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            cancelled
+                        }
+                    };
+                    if should_interrupt {
+                        bridge.interrupt_turn(&session_id, &turn).await;
+                    }
+                }
+                Err(error) if error.kind() == Some("timeout") && cancelled => {
+                    if let Some(session) = lock(&bridge.sessions).get_mut(&session_id) {
+                        session.abandoned.insert(command.clone());
+                    }
+                    bridge.interrupt_turn(&session_id, &command).await;
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    async fn finish_ended(
+        &self,
+        session_id: &str,
+        ended_res: Result<Ended, oneshot::error::RecvError>,
+    ) -> Result<PromptResponse, Error> {
+        match ended_res {
             Ok(Ended::Completed(usage)) => {
                 Ok(PromptResponse::new(StopReason::EndTurn).usage(usage))
             }
@@ -1470,6 +1728,7 @@ impl Bridge {
             return false;
         }
         waiter.submitted = false;
+        waiter.acked = false;
         session.unprompted.remove(to);
         session.waiting.insert(to.to_string(), waiter);
         true
@@ -1496,6 +1755,7 @@ impl Bridge {
             let sessions = lock(&self.sessions);
             let session = sessions
                 .get(&request.session_id)
+                .filter(|s| s.placeholder.is_none())
                 .ok_or_else(|| unknown_session(&request.session_id))?;
             let turn = session
                 .running
@@ -1648,13 +1908,16 @@ impl Bridge {
     async fn set_mode(
         &self,
         request: SetSessionModeRequest,
+        mut ticket: GateTicket,
     ) -> Result<SetSessionModeResponse, Error> {
+        ticket.wait_turn().await;
         let session_id = request.session_id.0.to_string();
         let mode = request.mode_id.0.to_string();
         let (current_mode, current_profile, current_axis) = {
             let sessions = lock(&self.sessions);
             let session = sessions
                 .get(&session_id)
+                .filter(|s| s.placeholder.is_none())
                 .ok_or_else(|| unknown_session(&session_id))?;
             (
                 session.mode.clone(),
@@ -1705,6 +1968,7 @@ impl Bridge {
                     )
                     .await
                     .map_err(refused)?;
+                self.msp.flush_events().await;
                 let new_profile = result
                     .pointer("/permissionState/profileId")
                     .and_then(Value::as_str)
@@ -1732,6 +1996,13 @@ impl Bridge {
             .request_within("session/setApprovalMode", params, TIMEOUT_SETTING)
             .await
             .map_err(refused)?;
+        // Record the new mode immediately after setApprovalMode succeeds so a
+        // profile-changed notice emitted during the loosen switch below does
+        // not see the old strict mode and snap the profile back to :ask-me.
+        if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
+            session.mode = mode.clone();
+        }
+        self.msp.flush_events().await;
 
         // Loosening to Allow all with --disable-sandbox also switches the profile.
         if !wants_strict
@@ -1754,6 +2025,7 @@ impl Bridge {
                 .await
             {
                 Ok(result) => {
+                    self.msp.flush_events().await;
                     if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
                         session.permission_profile = result
                             .pointer("/permissionState/profileId")
@@ -1779,18 +2051,30 @@ impl Bridge {
             }
         }
 
-        if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
-            session.mode = mode;
+        let meta = lock(&self.sessions).get(&session_id).and_then(|session| {
+            posture_meta(
+                session.permission_profile.as_deref(),
+                session.approval_axis.as_deref(),
+            )
+        });
+        let mut resp = SetSessionModeResponse::new();
+        if let Some(meta) = meta {
+            resp = resp.meta(meta);
         }
-        Ok(SetSessionModeResponse::new())
+        Ok(resp)
     }
 
     async fn set_config(
         &self,
         request: SetSessionConfigOptionRequest,
+        mut ticket: GateTicket,
     ) -> Result<SetSessionConfigOptionResponse, Error> {
+        ticket.wait_turn().await;
         let session_id = request.session_id.0.to_string();
-        if !lock(&self.sessions).contains_key(&session_id) {
+        if lock(&self.sessions)
+            .get(&session_id)
+            .is_none_or(|s| s.placeholder.is_some())
+        {
             return Err(unknown_session(&session_id));
         }
         let value = request
@@ -1821,6 +2105,9 @@ impl Bridge {
                     .request_within("session/setModel", params, TIMEOUT_SETTING)
                     .await
                     .map_err(refused)?;
+                // Drain earlier host notifications (session/modelChanged) so
+                // ConfigOptionUpdate reaches the client before the response.
+                self.msp.flush_events().await;
                 if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
                     session.model = Some(value);
                     reconcile_effort(session);
@@ -1856,6 +2143,9 @@ impl Bridge {
                             refused(error)
                         }
                     })?;
+                // Drain earlier host notifications (session/reasoningEffortChanged) so
+                // ConfigOptionUpdate reaches the client before the response.
+                self.msp.flush_events().await;
                 if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
                     session.effort = Some(value);
                 }
@@ -1908,6 +2198,9 @@ impl Bridge {
                             self.host_version()
                         ),
                     );
+                }
+                Event::Sync(tx) => {
+                    let _ = tx.send(());
                 }
             }
         }
@@ -1991,6 +2284,14 @@ impl Bridge {
                                 );
                             }
                             updates = session.transcript.item(item);
+                            if method == "item/completed"
+                                && let Some(id) = item_id
+                                && session.transcript.is_settled_tool(id)
+                                && item_turn.as_deref() != session.running.as_deref()
+                            {
+                                session.item_turns.remove(id);
+                                session.transcript.forget(id);
+                            }
                         }
                     }
                 }
@@ -2026,6 +2327,14 @@ impl Bridge {
                             });
                             return;
                         }
+                        if let Some(c) = cmd.as_deref()
+                            && c != turn_id
+                            && let Some(mut waiter) = session.waiting.remove(c)
+                        {
+                            waiter.acked = true;
+                            session.unprompted.remove(&turn_id);
+                            session.waiting.insert(turn_id.clone(), waiter);
+                        }
                         if !session.waiting.contains_key(&turn_id) {
                             session.unprompted.insert(turn_id);
                         }
@@ -2039,6 +2348,19 @@ impl Bridge {
                         let _ = waiter
                             .done
                             .send(ended(params, waiter.usage, &self.host_version()));
+                    } else if !was_abandoned && session.has_unacked_waiter() {
+                        // A fast turn with server-assigned turnId != commandId can complete
+                        // before turn/start's reply reveals its turnId; stash for turn/start.
+                        session.unprompted.remove(&turn);
+                        if session.early_completed.len() >= 16
+                            && !session.early_completed.contains_key(&turn)
+                        {
+                            session.early_completed.clear();
+                        }
+                        let usage = session.early_usage.remove(&turn);
+                        session
+                            .early_completed
+                            .insert(turn, ended(params, usage, &self.host_version()));
                     } else if session.unprompted.remove(&turn) && !was_abandoned {
                         let (used, size) = session.context.unwrap_or((0, 0));
                         let terminal = params
@@ -2061,10 +2383,20 @@ impl Bridge {
                     }
                 }
                 "session/tokenUsage" => {
-                    if let Some(waiter) =
-                        text("turnId").and_then(|turn| session.waiting.get_mut(&turn))
-                    {
-                        waiter.usage = translate::add_usage(waiter.usage.take(), params);
+                    if let Some(turn) = text("turnId") {
+                        if let Some(waiter) = session.waiting.get_mut(&turn) {
+                            waiter.usage = translate::add_usage(waiter.usage.take(), params);
+                        } else if session.has_unacked_waiter() {
+                            if session.early_usage.len() >= 16
+                                && !session.early_usage.contains_key(&turn)
+                            {
+                                session.early_usage.clear();
+                            }
+                            let prev = session.early_usage.remove(&turn);
+                            if let Some(updated) = translate::add_usage(prev, params) {
+                                session.early_usage.insert(turn, updated);
+                            }
+                        }
                     }
                 }
                 "session/contextUsage" => {
@@ -2139,91 +2471,69 @@ impl Bridge {
                             Some(":ask-me" | ":read-only") => Some("onRequest".to_string()),
                             _ => None,
                         });
-                    if inferred_axis.is_some() {
-                        session.approval_axis = inferred_axis;
+                    // Always overwrite approval_axis so an unknown or custom profile
+                    // never inherits a stale axis from the previous profile.
+                    session.approval_axis = inferred_axis.clone();
+                    if inferred_axis.is_none() {
+                        let observed_profile = session.permission_profile.clone();
+                        let bridge = self.clone();
+                        let cx = cx.clone();
+                        let sid = session_id.to_string();
+                        drop(sessions);
+                        tokio::spawn(async move {
+                            let Ok(read) = bridge
+                                .msp
+                                .request_within(
+                                    "session/read",
+                                    json!({"sessionId": sid, "excludeItems": true}),
+                                    TIMEOUT_QUERY,
+                                )
+                                .await
+                            else {
+                                return;
+                            };
+                            let read_profile = read
+                                .pointer("/session/permissionState/profileId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let read_axis = read
+                                .pointer("/session/permissionState/axes/approval")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let needs_tighten = {
+                                let mut sessions = lock(&bridge.sessions);
+                                let Some(session) = sessions.get_mut(&sid) else {
+                                    return;
+                                };
+                                if session.permission_profile != observed_profile {
+                                    return;
+                                }
+                                session.permission_profile = read_profile;
+                                session.approval_axis = read_axis;
+                                posture_is_allow_all(
+                                    session.permission_profile.as_deref(),
+                                    session.approval_axis.as_deref(),
+                                ) && session.mode != "allowAll"
+                            };
+                            if needs_tighten {
+                                bridge.tighten_or_report_allow_all(&cx, &sid).await;
+                            }
+                        });
+                        return;
                     }
                     if posture_is_allow_all(
                         session.permission_profile.as_deref(),
                         session.approval_axis.as_deref(),
                     ) && session.mode != "allowAll"
                     {
-                        let (ephemeral, experimental_api) = {
-                            let host = lock(&self.host);
-                            (host.ephemeral, host.experimental_api)
-                        };
-                        if ephemeral || !experimental_api {
-                            session.mode = "allowAll".to_string();
-                            updates.push(SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
-                                "allowAll",
-                            )));
-                        } else {
-                            let bridge = self.clone();
-                            let cx = cx.clone();
-                            let sid = session_id.to_string();
-                            drop(sessions);
-                            tokio::spawn(async move {
-                                let profile_params = json!({
-                                    "commandId": command_id(),
-                                    "sessionId": sid,
-                                    "profileId": ":ask-me",
-                                });
-                                let tightened = match bridge
-                                    .msp
-                                    .request_within(
-                                        "session/setPermissionProfile",
-                                        profile_params,
-                                        TIMEOUT_SETTING,
-                                    )
-                                    .await
-                                {
-                                    Ok(result) => {
-                                        let new_profile = result
-                                            .pointer("/permissionState/profileId")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_string)
-                                            .or_else(|| Some(":ask-me".to_string()));
-                                        let new_axis = result
-                                            .pointer("/permissionState/axes/approval")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_string);
-                                        let still_open = posture_is_allow_all(
-                                            new_profile.as_deref(),
-                                            new_axis.as_deref(),
-                                        );
-                                        if let Some(session) = lock(&bridge.sessions).get_mut(&sid)
-                                        {
-                                            session.permission_profile = new_profile;
-                                            session.approval_axis = new_axis;
-                                        }
-                                        !still_open
-                                    }
-                                    Err(_) => false,
-                                };
-                                if !tightened {
-                                    let notify_client = {
-                                        let mut sessions = lock(&bridge.sessions);
-                                        if let Some(session) = sessions.get_mut(&sid)
-                                            && session.mode != "allowAll"
-                                        {
-                                            session.mode = "allowAll".to_string();
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if notify_client {
-                                        send(
-                                            &cx,
-                                            &sid,
-                                            SessionUpdate::CurrentModeUpdate(
-                                                CurrentModeUpdate::new("allowAll"),
-                                            ),
-                                        );
-                                    }
-                                }
-                            });
-                            return;
-                        }
+                        let bridge = self.clone();
+                        let cx = cx.clone();
+                        let sid = session_id.to_string();
+                        drop(sessions);
+                        tokio::spawn(async move {
+                            bridge.tighten_or_report_allow_all(&cx, &sid).await;
+                        });
+                        return;
                     }
                 }
                 "approval/updated" => {
@@ -2246,13 +2556,22 @@ impl Bridge {
                     }
                 }
                 "session/closed" => {
-                    // An idle unload keeps the conversation on disk so the next
-                    // prompt can reopen it; drop all transient turn/item/approval state.
-                    for (_, waiter) in session.waiting.drain() {
-                        let _ = waiter.done.send(Ended::Failed {
-                            kind: "sessionClosed".to_string(),
-                            message: "Muse closed the session".to_string(),
-                        });
+                    // An idle unload keeps the conversation on disk so unsubmitted
+                    // prompts (e.g. queued behind the gate or mid-resume) can reopen
+                    // it on sessionNotLoaded; only fail waiters already sent to Muse.
+                    let submitted_turns: Vec<String> = session
+                        .waiting
+                        .iter()
+                        .filter(|(_, waiter)| waiter.submitted)
+                        .map(|(turn, _)| turn.clone())
+                        .collect();
+                    for turn in submitted_turns {
+                        if let Some(waiter) = session.waiting.remove(&turn) {
+                            let _ = waiter.done.send(Ended::Failed {
+                                kind: "sessionClosed".to_string(),
+                                message: "Muse closed the session".to_string(),
+                            });
+                        }
                     }
                     session.clear_on_close();
                 }
@@ -2267,6 +2586,73 @@ impl Bridge {
         }
         for update in updates {
             send(cx, session_id, update);
+        }
+    }
+
+    /// Re-tightens a session back to `:ask-me` when Muse moved it to an Allow all
+    /// posture under a strict mode, or informs the client that mode is now `allowAll`.
+    async fn tighten_or_report_allow_all(&self, cx: &ConnectionTo<Client>, sid: &str) {
+        let (ephemeral, experimental_api) = {
+            let host = lock(&self.host);
+            (host.ephemeral, host.experimental_api)
+        };
+        let tightened = if ephemeral || !experimental_api {
+            false
+        } else {
+            let profile_params = json!({
+                "commandId": command_id(),
+                "sessionId": sid,
+                "profileId": ":ask-me",
+            });
+            match self
+                .msp
+                .request_within(
+                    "session/setPermissionProfile",
+                    profile_params,
+                    TIMEOUT_SETTING,
+                )
+                .await
+            {
+                Ok(result) => {
+                    let new_profile = result
+                        .pointer("/permissionState/profileId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| Some(":ask-me".to_string()));
+                    let new_axis = result
+                        .pointer("/permissionState/axes/approval")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let still_open =
+                        posture_is_allow_all(new_profile.as_deref(), new_axis.as_deref());
+                    if let Some(session) = lock(&self.sessions).get_mut(sid) {
+                        session.permission_profile = new_profile;
+                        session.approval_axis = new_axis;
+                    }
+                    !still_open
+                }
+                Err(_) => false,
+            }
+        };
+        if !tightened {
+            let notify_client = {
+                let mut sessions = lock(&self.sessions);
+                if let Some(session) = sessions.get_mut(sid)
+                    && session.mode != "allowAll"
+                {
+                    session.mode = "allowAll".to_string();
+                    true
+                } else {
+                    false
+                }
+            };
+            if notify_client {
+                send(
+                    cx,
+                    sid,
+                    SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new("allowAll")),
+                );
+            }
         }
     }
 

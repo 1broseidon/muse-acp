@@ -48,6 +48,9 @@ pub enum Event {
         method: String,
         params: Value,
     },
+    /// Internal barrier used by [`Msp::flush_events`] so handlers can wait for
+    /// earlier host notifications to be routed before answering a request.
+    Sync(oneshot::Sender<()>),
 }
 
 /// An error answer from the host, or the host having gone away.
@@ -95,6 +98,7 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>
 /// A connection to one `muse serve` host.
 pub struct Msp {
     outgoing: mpsc::UnboundedSender<String>,
+    events: mpsc::WeakUnboundedSender<Event>,
     pending: Pending,
     next_id: AtomicU64,
 }
@@ -108,15 +112,30 @@ impl Msp {
     ) -> (Self, mpsc::UnboundedReceiver<Event>) {
         let (outgoing, lines) = mpsc::unbounded_channel();
         let (events, received) = mpsc::unbounded_channel();
+        let weak_events = events.downgrade();
+        let weak_outgoing = outgoing.downgrade();
         let pending: Pending = Arc::default();
         tokio::spawn(write_lines(writer, lines));
-        tokio::spawn(read_lines(reader, pending.clone(), events));
+        tokio::spawn(read_lines(reader, pending.clone(), events, weak_outgoing));
         let msp = Self {
             outgoing,
+            events: weak_events,
             pending,
             next_id: AtomicU64::new(1),
         };
         (msp, received)
+    }
+
+    /// Waits until every host event queued before this call has been processed
+    /// by the event router, preserving wire order between a host notification
+    /// and the response that followed it.
+    pub(crate) async fn flush_events(&self) {
+        if let Some(events) = self.events.upgrade() {
+            let (tx, rx) = oneshot::channel();
+            if events.send(Event::Sync(tx)).is_ok() {
+                let _ = rx.await;
+            }
+        }
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -397,35 +416,108 @@ async fn read_bounded_line(
     }
 }
 
-/// Pulls a numeric JSON-RPC response `id` from the prefix of an oversized frame.
-fn extract_response_id(head: &[u8]) -> Option<u64> {
-    let text = String::from_utf8_lossy(head);
-    if text.contains("\"method\"") {
-        return None;
-    }
-    let bytes = text.as_bytes();
+/// Scans the prefix of an oversized JSON-RPC object for its top-level (depth 1)
+/// `"id"` and `"method"` members, ignoring anything nested or inside strings.
+fn extract_top_level_header(head: &[u8]) -> (Option<Value>, bool) {
     let mut i = 0;
-    while i + 4 <= bytes.len() {
-        if &bytes[i..i + 4] == b"\"id\"" {
-            let mut j = i + 4;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b':' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                let start = j;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > start {
-                    return std::str::from_utf8(&bytes[start..j]).ok()?.parse().ok();
-                }
-            }
-        }
+    while i < head.len() && head[i].is_ascii_whitespace() {
         i += 1;
+    }
+    if head.get(i) != Some(&b'{') {
+        return (None, false);
+    }
+    i += 1;
+    let mut depth = 1usize;
+    let mut id: Option<Value> = None;
+    let mut has_method = false;
+
+    while i < head.len() && depth > 0 {
+        match head[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                let Some(end) = scan_json_string(head, i) else {
+                    break;
+                };
+                i = end;
+                if depth != 1 {
+                    continue;
+                }
+                let mut j = i;
+                while j < head.len() && head[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if head.get(j) != Some(&b':') {
+                    continue;
+                }
+                let key = &head[start..end];
+                if key == b"\"method\"" {
+                    has_method = true;
+                } else if key == b"\"id\"" {
+                    j += 1;
+                    while j < head.len() && head[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if head.get(j) == Some(&b'"') {
+                        if let Some(val_end) = scan_json_string(head, j) {
+                            if let Ok(s) = serde_json::from_slice::<String>(&head[j..val_end]) {
+                                id = Some(Value::String(s));
+                            }
+                            i = val_end;
+                        } else {
+                            break;
+                        }
+                    } else if matches!(head.get(j), Some(b'-' | b'0'..=b'9')) {
+                        let val_start = j;
+                        if head[j] == b'-' {
+                            j += 1;
+                        }
+                        let digits_start = j;
+                        while j < head.len() && head[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        // Require a closing JSON delimiter so a truncated number at the end
+                        // of the 512-byte head is never misread as a shorter id.
+                        if j > digits_start
+                            && matches!(
+                                head.get(j),
+                                Some(b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                            )
+                            && let Ok(raw) = std::str::from_utf8(&head[val_start..j])
+                        {
+                            if let Ok(n) = raw.parse::<u64>() {
+                                id = Some(json!(n));
+                            } else if let Ok(n) = raw.parse::<i64>() {
+                                id = Some(json!(n));
+                            }
+                        }
+                        i = j;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (id, has_method)
+}
+
+/// Returns the byte index just past the closing `"` of a JSON string starting at `start`,
+/// or `None` if the string is truncated before closing.
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
     }
     None
 }
@@ -434,6 +526,7 @@ async fn read_lines(
     reader: impl AsyncRead + Unpin,
     pending: Pending,
     events: mpsc::UnboundedSender<Event>,
+    outgoing: mpsc::WeakUnboundedSender<String>,
 ) {
     let mut reader = BufReader::new(reader);
     while let Ok(outcome) = read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
@@ -443,7 +536,26 @@ async fn read_lines(
                 crate::log_line(&format!(
                     "muse-acp: dropped an oversized frame ({bytes} bytes)"
                 ));
-                if let Some(id) = extract_response_id(&head)
+                let (id, has_method) = extract_top_level_header(&head);
+                if has_method {
+                    if let Some(id) = id
+                        && let Some(outgoing) = outgoing.upgrade()
+                    {
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32603,
+                                "message": format!(
+                                    "muse serve request was too large ({bytes} bytes, limit {} MiB)",
+                                    MAX_FRAME_BYTES / (1024 * 1024)
+                                ),
+                                "data": {"kind": "requestTooLarge", "retryable": false}
+                            }
+                        });
+                        let _ = outgoing.send(frame.to_string());
+                    }
+                } else if let Some(id) = id.as_ref().and_then(Value::as_u64)
                     && let Some(answer) = lock(&pending).remove(&id)
                 {
                     let _ = answer.send(Err(RpcError {
@@ -600,6 +712,70 @@ mod tests {
             err.message
         );
         host.await.unwrap();
+    }
+
+    #[test]
+    fn oversized_header_only_reads_top_level_id_and_method() {
+        // Nested "id":999 inside result must never be treated as the top-level id.
+        let nested_only = br#"{"jsonrpc":"2.0","result":{"id":999,"blob":"aaaa"#;
+        assert_eq!(extract_top_level_header(nested_only), (None, false));
+
+        // Escaped "\"id\":99" inside a string value must be ignored; real depth-1 id wins.
+        let escaped_str = br#"{"jsonrpc":"2.0","note":"\"id\":99","id":42,"result":{"id":7}}"#;
+        assert_eq!(
+            extract_top_level_header(escaped_str),
+            (Some(json!(42)), false)
+        );
+
+        // Server request with string or numeric id at depth 1.
+        let req_str =
+            br#"{"jsonrpc":"2.0","id":"srv-9","method":"approval/request","params":{"id":1}}"#;
+        assert_eq!(
+            extract_top_level_header(req_str),
+            (Some(json!("srv-9")), true)
+        );
+        let req_num = br#"{"jsonrpc":"2.0","method":"approval/request","id":7,"params":{"blob":"x"#;
+        assert_eq!(extract_top_level_header(req_num), (Some(json!(7)), true));
+
+        // A truncated digit at the end of the 512-byte prefix must not be misread.
+        let truncated = br#"{"jsonrpc":"2.0","id":123"#;
+        assert_eq!(extract_top_level_header(truncated), (None, false));
+    }
+
+    #[tokio::test]
+    async fn oversized_server_request_receives_error_response() {
+        let (client_io, host_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (host_read, mut host_write) = tokio::io::split(host_io);
+        let (_msp, _events) = Msp::connect(client_read, client_write);
+
+        let host = tokio::spawn(async move {
+            let header = r#"{"jsonrpc":"2.0","id":"req-big-1","method":"approval/request","params":{"id":999,"blob":""#;
+            host_write.write_all(header.as_bytes()).await.unwrap();
+            let chunk = vec![b'z'; 64 * 1024];
+            let mut written = header.len();
+            while written <= MAX_FRAME_BYTES {
+                host_write.write_all(&chunk).await.unwrap();
+                written += chunk.len();
+            }
+            host_write.write_all(b"\"}}\n").await.unwrap();
+            host_write.flush().await.unwrap();
+
+            let mut reader = BufReader::new(host_read);
+            let mut reply_line = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut reply_line)
+                .await
+                .unwrap();
+            serde_json::from_str::<Value>(&reply_line).unwrap()
+        });
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), host)
+            .await
+            .expect("oversized server request must be answered promptly")
+            .unwrap();
+        assert_eq!(reply["id"], "req-big-1");
+        assert_eq!(reply["error"]["code"], -32603);
+        assert_eq!(reply["error"]["data"]["kind"], "requestTooLarge");
     }
 
     #[tokio::test]

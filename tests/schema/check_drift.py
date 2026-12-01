@@ -18,6 +18,7 @@ USED_METHODS = [
     "session/list",
     "session/start",
     "session/resume",
+    "session/read",
     "session/setApprovalMode",
     "session/setPermissionProfile",
     "session/setModel",

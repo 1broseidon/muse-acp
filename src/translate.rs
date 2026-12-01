@@ -54,12 +54,29 @@ struct Sent {
     fields: HashMap<String, String>,
     tool_announced: bool,
     tool_settled: bool,
+    background: bool,
 }
 
 impl Transcript {
     /// Drops tracked streaming state for one item after its turn completes.
     pub fn forget(&mut self, item_id: &str) {
         self.items.remove(item_id);
+    }
+
+    /// True while a tool call has been announced (or marked background) and
+    /// has not yet reached a terminal status, so `turn/completed` keeps its
+    /// record until a late `item/completed` settles it.
+    pub fn is_open_tool(&self, item_id: &str) -> bool {
+        self.items
+            .get(item_id)
+            .is_some_and(|sent| (sent.tool_announced || sent.background) && !sent.tool_settled)
+    }
+
+    /// True once a tracked tool call has settled into a terminal status.
+    pub fn is_settled_tool(&self, item_id: &str) -> bool {
+        self.items
+            .get(item_id)
+            .is_some_and(|sent| sent.tool_settled)
     }
 
     /// Drops all tracked item state when a session is unloaded.
@@ -81,6 +98,11 @@ impl Transcript {
         let kind = str_field(item, "kind").unwrap_or_default();
         let sent = self.items.entry(id.to_string()).or_default();
         sent.kind = kind.to_string();
+        if item.get("background").and_then(Value::as_bool) == Some(true)
+            || item.get("backgroundStatus").is_some()
+        {
+            sent.background = true;
+        }
         match kind {
             "agentMessage" | "reasoning" => streamed_fields(item)
                 .into_iter()

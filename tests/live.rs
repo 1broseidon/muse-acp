@@ -172,6 +172,7 @@ async fn effort_changes_without_restart() {
 
     let updates = Arc::new(Mutex::new(Vec::<SessionUpdate>::new()));
     let heard = updates.clone();
+    let updates_in_conv = updates.clone();
     let conversation = Client
         .v1()
         .on_receive_notification(
@@ -225,6 +226,20 @@ async fn effort_changes_without_restart() {
                     panic!("expected select");
                 };
                 assert_eq!(sel.current_value.0.as_ref(), "high");
+                // Wait inside the live connection so client-side notification dispatch
+                // delivers ConfigOptionUpdate before the stream closes.
+                for _ in 0..200 {
+                    let saw_high = updates_in_conv.lock().unwrap().iter().any(|u| {
+                        matches!(u, SessionUpdate::ConfigOptionUpdate(cfg) if cfg.config_options.iter().any(|o| {
+                            o.id.0.as_ref() == "effort"
+                                && matches!(&o.kind, SessionConfigKind::Select(s) if s.current_value.0.as_ref() == "high")
+                        }))
+                    });
+                    if saw_high {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 Ok(())
             },
         );
@@ -576,19 +591,35 @@ async fn durable_echo_host_applies_ask_me_and_switches_modes() {
                 "onRequest"
             );
 
-            // Switch to allowAll and tighten back to promptUnmatched on a real durable host.
-            cx.send_request(SetSessionModeRequest::new(
-                session.session_id.clone(),
-                "allowAll",
-            ))
-            .block_task()
-            .await?;
-            cx.send_request(SetSessionModeRequest::new(
-                session.session_id.clone(),
-                "promptUnmatched",
-            ))
-            .block_task()
-            .await?;
+            // Switch to allowAll and tighten back to promptUnmatched on a real durable host;
+            // without --disable-sandbox, the :ask-me sandbox profile stays active across switches.
+            let allow_resp = cx
+                .send_request(SetSessionModeRequest::new(
+                    session.session_id.clone(),
+                    "allowAll",
+                ))
+                .block_task()
+                .await?;
+            let allow_meta = allow_resp
+                .meta
+                .as_ref()
+                .expect("set_mode response reports posture _meta");
+            assert_eq!(allow_meta["muse"]["permissionProfile"], ":ask-me");
+            assert_eq!(allow_meta["muse"]["approvalAxis"], "onRequest");
+
+            let tighten_resp = cx
+                .send_request(SetSessionModeRequest::new(
+                    session.session_id.clone(),
+                    "promptUnmatched",
+                ))
+                .block_task()
+                .await?;
+            let tighten_meta = tighten_resp
+                .meta
+                .as_ref()
+                .expect("set_mode response reports posture _meta");
+            assert_eq!(tighten_meta["muse"]["permissionProfile"], ":ask-me");
+            assert_eq!(tighten_meta["muse"]["approvalAxis"], "onRequest");
 
             let answer = cx
                 .send_request(PromptRequest::new(
@@ -605,6 +636,65 @@ async fn durable_echo_host_applies_ask_me_and_switches_modes() {
         .await
         .expect("durable echo conversation finished in time")
         .expect("durable echo conversation succeeded");
+
+    // Also verify --disable-sandbox switches the real durable host's profile
+    // :ask-me -> :unrestricted (sticks without snap-back) -> :ask-me.
+    let mut unsandboxed = Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+        .args(["--", "--provider", "echo", "--disable-sandbox"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("muse-acp starts on durable echo host with --disable-sandbox");
+    let u_stdin = unsandboxed.stdin.take().unwrap();
+    let u_stdout = unsandboxed.stdout.take().unwrap();
+    let unsandboxed_conv = Client.v1().connect_with(
+        ByteStreams::new(u_stdin.compat_write(), u_stdout.compat()),
+        async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(&workspace))
+                .block_task()
+                .await?;
+            let meta = session.meta.as_ref().expect("initial posture _meta");
+            assert_eq!(meta["muse"]["permissionProfile"], ":ask-me");
+            assert_eq!(meta["muse"]["approvalAxis"], "onRequest");
+
+            let allow_resp = cx
+                .send_request(SetSessionModeRequest::new(
+                    session.session_id.clone(),
+                    "allowAll",
+                ))
+                .block_task()
+                .await?;
+            let allow_meta = allow_resp.meta.as_ref().expect("allowAll posture _meta");
+            assert_eq!(allow_meta["muse"]["permissionProfile"], ":unrestricted");
+            assert_eq!(allow_meta["muse"]["approvalAxis"], "allowAll");
+
+            let tighten_resp = cx
+                .send_request(SetSessionModeRequest::new(
+                    session.session_id,
+                    "promptUnmatched",
+                ))
+                .block_task()
+                .await?;
+            let tighten_meta = tighten_resp.meta.as_ref().expect("tightened posture _meta");
+            assert_eq!(tighten_meta["muse"]["permissionProfile"], ":ask-me");
+            assert_eq!(tighten_meta["muse"]["approvalAxis"], "onRequest");
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), unsandboxed_conv)
+        .await
+        .expect("unsandboxed durable echo conversation finished in time")
+        .expect("unsandboxed durable echo conversation succeeded");
     let _ = std::fs::remove_dir_all(&root);
 }
 

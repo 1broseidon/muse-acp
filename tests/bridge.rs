@@ -12,8 +12,9 @@ use agent_client_protocol::v1::schema::{
     InitializeRequest, InitializeResponse, ListSessionsRequest, LoadSessionRequest, McpServer,
     McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, ToolCallStatus,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
+    ToolCallStatus,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{ByteStreams, Client, UntypedMessage};
@@ -2831,4 +2832,1431 @@ async fn complete(
     how["sessionId"] = json!(session);
     how["turnId"] = json!(turn);
     notify(write, "turn/completed", how).await;
+}
+
+/// Runs `body` as an ACP client against `bridge::serve_with_options` and a
+/// caller-supplied MSP host coroutine.
+async fn with_custom_host<H, HFut, F>(options: bridge::BridgeOptions, host: H, body: F) -> Seen
+where
+    H: FnOnce(DuplexStream, Seen) -> HFut + Send + 'static,
+    HFut: std::future::Future<Output = ()> + Send + 'static,
+    F: AsyncFnOnce(
+        ConnectionTo<agent_client_protocol::Agent>,
+        Seen,
+    ) -> Result<(), agent_client_protocol::Error>,
+{
+    let seen = Seen::default();
+    let (client_io, agent_io) = tokio::io::duplex(1 << 16);
+    let (bridge_io, host_io) = tokio::io::duplex(1 << 16);
+
+    tokio::spawn(host(host_io, seen.clone()));
+    let (bridge_read, bridge_write) = tokio::io::split(bridge_io);
+    let (msp, events) = Msp::connect(bridge_read, bridge_write);
+    let (agent_read, agent_write) = tokio::io::split(agent_io);
+    tokio::spawn(bridge::serve_with_options(
+        ByteStreams::new(agent_write.compat_write(), agent_read.compat()),
+        msp,
+        events,
+        options,
+    ));
+
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let updates = seen.updates.clone();
+    let permissions = seen.permissions.clone();
+    let body_seen = seen.clone();
+    let run = Client
+        .v1()
+        .on_receive_notification(
+            move |notification: SessionNotification, _cx| {
+                let updates = updates.clone();
+                async move {
+                    updates.lock().unwrap().push(notification.update);
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            move |request: RequestPermissionRequest,
+                  responder: Responder<RequestPermissionResponse>,
+                  _cx| {
+                let permissions = permissions.clone();
+                async move {
+                    let allow = request
+                        .options
+                        .iter()
+                        .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+                        .map(|option| option.option_id.clone());
+                    permissions.lock().unwrap().push(request);
+                    let outcome = match allow {
+                        Some(option) => RequestPermissionOutcome::Selected(
+                            SelectedPermissionOutcome::new(option),
+                        ),
+                        None => RequestPermissionOutcome::Cancelled,
+                    };
+                    responder.respond(RequestPermissionResponse::new(outcome))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_with(
+            ByteStreams::new(client_write.compat_write(), client_read.compat()),
+            async move |cx| body(cx, body_seen).await,
+        );
+    tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .expect("the conversation finished in time")
+        .expect("the conversation succeeded");
+    seen
+}
+
+/// Answers standard handshake/setup requests (`initialize`, `initialized`,
+/// `session/start`, `model/list`, `account/read`, `usage/read`) for custom-host tests.
+async fn answer_standard_setup(
+    write: &mut (impl AsyncWrite + Unpin),
+    method: &str,
+    id: &Value,
+    params: &Value,
+) -> bool {
+    match method {
+        "initialize" => {
+            answer(
+                write,
+                id,
+                json!({
+                    "serverInfo": {"name": "muse", "version": bridge::TESTED_MUSE},
+                    "schema": {
+                        "version": 1,
+                        "fingerprint": bridge::TESTED_FINGERPRINT,
+                        "experimentalFingerprint": bridge::TESTED_EXPERIMENTAL_FINGERPRINT,
+                        "compatibilityEpoch": 0,
+                    },
+                    "grantedCapabilities": ["sessionMcp"],
+                    "experimentalApi": true,
+                    "ephemeral": false
+                }),
+            )
+            .await;
+            true
+        }
+        "initialized" => true,
+        "session/start" => {
+            let mut s = session_object(TEST_SESSION_ID);
+            if let Some(profile) = params.get("permissionProfile").and_then(Value::as_str) {
+                let axis = if profile == ":unrestricted" {
+                    "allowAll"
+                } else {
+                    "onRequest"
+                };
+                s["permissionState"] = json!({
+                    "profileId": profile,
+                    "reviewerAttached": false,
+                    "reviewerAuthority": "none",
+                    "axes": {"filesystem": "workspaceWrite", "network": "disabled", "approval": axis, "reviewer": "none"}
+                });
+            }
+            answer(
+                write,
+                id,
+                json!({"commandId": params["commandId"], "status": "accepted", "session": s}),
+            )
+            .await;
+            true
+        }
+        "model/list" => {
+            answer(
+                write,
+                id,
+                json!({"providerId": "meta", "profileId": null, "source": "providerCatalog", "models": [
+                    {"modelId": "wonder", "displayLabel": "Wonder", "providerId": "meta", "isActive": true, "isDefault": true,
+                     "variants": ["low", "high", "max"], "defaultReasoningEffort": "high"}
+                ]}),
+            )
+            .await;
+            true
+        }
+        "account/read" => {
+            answer(write, id, json!({"state": "loggedIn", "label": "test"})).await;
+            true
+        }
+        "usage/read" => {
+            answer(write, id, json!({})).await;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[tokio::test]
+async fn set_config_delivers_config_option_update_before_response() {
+    // Round 2 item 1: Muse emits session/reasoningEffortChanged before answering
+    // session/setReasoningEffort. The adapter must flush ConfigOptionUpdate to ACP
+    // BEFORE SetSessionConfigOptionResponse so clients closing or reading right
+    // after the response never miss it.
+    with_custom_host(
+        bridge::BridgeOptions::default(),
+        |io, seen| async move {
+            let (read, mut write) = tokio::io::split(io);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host.lock().unwrap().push((method.to_string(), params.clone()));
+                if answer_standard_setup(&mut write, method, &id, &params).await {
+                    continue;
+                }
+                if method == "session/setReasoningEffort" {
+                    let tier = params["reasoningEffort"].as_str().unwrap();
+                    // Flood several notifications right ahead of the effort change so
+                    // route() has real queued work before SetSessionConfigOptionResponse.
+                    for i in 0..8 {
+                        notify(
+                            &mut write,
+                            "session/contextUsage",
+                            json!({"sessionId": TEST_SESSION_ID, "usedTokens": i, "windowTokens": 1000}),
+                        )
+                        .await;
+                    }
+                    notify(
+                        &mut write,
+                        "session/reasoningEffortChanged",
+                        json!({"sessionId": TEST_SESSION_ID, "reasoningEffort": tier, "source": "user"}),
+                    )
+                    .await;
+                    answer(
+                        &mut write,
+                        &id,
+                        json!({"commandId": params["commandId"], "status": "accepted"}),
+                    )
+                    .await;
+                }
+            }
+        },
+        async |cx, seen| {
+            let session = open(&cx).await;
+            let resp = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    session, "effort", "high",
+                ))
+                .block_task()
+                .await?;
+            let effort = resp
+                .config_options
+                .iter()
+                .find(|o| o.id.0.as_ref() == "effort")
+                .expect("response carries effort config option");
+            let SessionConfigKind::Select(sel) = &effort.kind else {
+                panic!("expected select");
+            };
+            assert_eq!(sel.current_value.0.as_ref(), "high");
+
+            // ConfigOptionUpdate must already have been written ahead of the response;
+            // wait a tiny yield for client-side notification task scheduling, then assert.
+            for _ in 0..20 {
+                let saw_update = seen.updates.lock().unwrap().iter().any(|u| {
+                    matches!(u, SessionUpdate::ConfigOptionUpdate(cfg) if cfg.config_options.iter().any(|o| {
+                        o.id.0.as_ref() == "effort"
+                            && matches!(&o.kind, SessionConfigKind::Select(s) if s.current_value.0.as_ref() == "high")
+                    }))
+                });
+                if saw_update {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("ConfigOptionUpdate for effort=high was not delivered before/with response");
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_during_unanswered_turn_start_finishes_in_10s_and_interrupts_late_ack() {
+    // Round 2 item 2a: cancelling while turn/start is unanswered (> 10s) must finish
+    // Cancelled at 10s (not wait 30s or return a timeout error), and a late turn/start
+    // ack after 20s must still be interrupted with the server-assigned turnId.
+    let (start1_seen_tx, start1_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let (start2_seen_tx, start2_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let start1_seen_tx = Arc::new(Mutex::new(Some(start1_seen_tx)));
+    let start2_seen_tx = Arc::new(Mutex::new(Some(start2_seen_tx)));
+
+    let seen = with_custom_host(
+        bridge::BridgeOptions::default(),
+        move |io, seen| async move {
+            let (read, write) = tokio::io::split(io);
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), params.clone()));
+                {
+                    let mut w = write.lock().await;
+                    if answer_standard_setup(&mut *w, method, &id, &params).await {
+                        continue;
+                    }
+                }
+                match method {
+                    "turn/start" => {
+                        let text = params["input"][0]["text"].as_str().unwrap_or_default();
+                        let cmd = params["commandId"].as_str().unwrap().to_string();
+                        if text == "slow-20s-ack" {
+                            if let Some(tx) = start1_seen_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let write_bg = write.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(20)).await;
+                                let mut w = write_bg.lock().await;
+                                answer(
+                                    &mut *w,
+                                    &id,
+                                    json!({
+                                        "commandId": cmd,
+                                        "status": "accepted",
+                                        "turnId": "late-after-cancel",
+                                        "startedNewTurn": true,
+                                        "disposition": "started"
+                                    }),
+                                )
+                                .await;
+                            });
+                        } else if text == "never-answered"
+                            && let Some(tx) = start2_seen_tx.lock().unwrap().take()
+                        {
+                            // Intentionally never answer turn/start (> 30s timeout).
+                            let _ = tx.send(());
+                        }
+                    }
+                    "turn/interrupt" => {
+                        let mut w = write.lock().await;
+                        answer(
+                            &mut *w,
+                            &id,
+                            json!({"commandId": params["commandId"], "status": "accepted"}),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        },
+        async |cx, seen| {
+            let session = open(&cx).await;
+
+            // Case 1: turn/start takes 20s to answer; cancel right after it hits Muse.
+            let t0 = tokio::time::Instant::now();
+            let p1 = cx.send_request(prompt(&session, "slow-20s-ack"));
+            start1_seen_rx.await.unwrap();
+            cx.send_notification(CancelNotification::new(session.clone()))?;
+            let r1 = p1.block_task().await?;
+            assert_eq!(r1.stop_reason, StopReason::Cancelled);
+            let elapsed1 = t0.elapsed();
+            assert!(
+                elapsed1 <= Duration::from_secs(11),
+                "cancel during hung turn/start must finish within 10s, took {elapsed1:?}"
+            );
+
+            // Advance past the 20s delayed ack so the background task receives it and interrupts.
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            assert!(
+                seen.asked("turn/interrupt")
+                    .iter()
+                    .any(|p| p["turnId"] == "late-after-cancel"),
+                "late turn/start ack must be interrupted with its server turnId; got {:?}",
+                seen.asked("turn/interrupt")
+            );
+
+            // Case 2: turn/start is NEVER answered (past 30s); cancel still returns Cancelled in 10s.
+            let t1 = tokio::time::Instant::now();
+            let p2 = cx.send_request(prompt(&session, "never-answered"));
+            start2_seen_rx.await.unwrap();
+            cx.send_notification(CancelNotification::new(session))?;
+            let r2 = p2.block_task().await?;
+            assert_eq!(r2.stop_reason, StopReason::Cancelled);
+            let elapsed2 = t1.elapsed();
+            assert!(
+                elapsed2 <= Duration::from_secs(11),
+                "cancel during unanswered turn/start must finish within 10s, took {elapsed2:?}"
+            );
+            Ok(())
+        },
+    )
+    .await;
+    assert!(seen.asked("turn/interrupt").len() >= 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_during_slow_idle_resume_finishes_within_10s() {
+    // Round 2 item 2b: cancelling during idle-unload session/resume (delayed 25s)
+    // must return Cancelled immediately without waiting for session/resume or sending
+    // a second turn/start.
+    let (resume_seen_tx, resume_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let resume_seen_tx = Arc::new(Mutex::new(Some(resume_seen_tx)));
+
+    let seen = with_custom_host(
+        bridge::BridgeOptions::default(),
+        move |io, seen| async move {
+            let (read, write) = tokio::io::split(io);
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), params.clone()));
+                {
+                    let mut w = write.lock().await;
+                    if answer_standard_setup(&mut *w, method, &id, &params).await {
+                        continue;
+                    }
+                }
+                match method {
+                    "turn/start" => {
+                        let mut w = write.lock().await;
+                        line_out(
+                            &mut *w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32010,
+                                    "message": "session is not loaded",
+                                    "data": {"kind": "sessionNotLoaded"}
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    "session/resume" => {
+                        if let Some(tx) = resume_seen_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let write_bg = write.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(25)).await;
+                            let mut w = write_bg.lock().await;
+                            answer(
+                                &mut *w,
+                                &id,
+                                json!({
+                                    "commandId": params["commandId"],
+                                    "status": "accepted",
+                                    "session": session_object(TEST_SESSION_ID),
+                                    "history": {"items": []},
+                                    "pendingRequests": []
+                                }),
+                            )
+                            .await;
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        },
+        async |cx, _seen| {
+            let session = open(&cx).await;
+            let t0 = tokio::time::Instant::now();
+            let waiting = cx.send_request(prompt(&session, "after idle"));
+            resume_seen_rx.await.unwrap();
+            cx.send_notification(CancelNotification::new(session))?;
+            let resp = waiting.block_task().await?;
+            assert_eq!(resp.stop_reason, StopReason::Cancelled);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed <= Duration::from_secs(1),
+                "cancel during slow idle resume must finish immediately, took {elapsed:?}"
+            );
+            // Let the delayed resume finish and ensure no second turn/start goes out.
+            tokio::time::sleep(Duration::from_secs(26)).await;
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(seen.asked("turn/start").len(), 1);
+    assert_eq!(seen.asked("session/resume").len(), 1);
+}
+
+#[tokio::test]
+async fn fast_turn_completing_before_turn_start_ack_sends_no_interrupt_and_handles_rekey() {
+    // Round 2 item 3: fast turns that emit turn/completed BEFORE turn/start's reply
+    // must (a) never send a stray turn/interrupt or leak abandoned ids when turnId == commandId,
+    // and (b) never hang when turnId != commandId (both with and without turn/started).
+    let seen = with_custom_host(
+        bridge::BridgeOptions::default(),
+        |io, seen| async move {
+            let (read, mut write) = tokio::io::split(io);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host.lock().unwrap().push((method.to_string(), params.clone()));
+                if answer_standard_setup(&mut write, method, &id, &params).await {
+                    continue;
+                }
+                if method == "turn/start" {
+                    let cmd = params["commandId"].as_str().unwrap().to_string();
+                    let text = params["input"][0]["text"].as_str().unwrap_or_default();
+                    match text {
+                        "fast-same-id" => {
+                            notify(
+                                &mut write,
+                                "turn/started",
+                                json!({"sessionId": TEST_SESSION_ID, "turnId": cmd, "commandId": cmd}),
+                            )
+                            .await;
+                            complete(&mut write, TEST_SESSION_ID, &cmd, json!({"terminal": "completed"})).await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            answer(
+                                &mut write,
+                                &id,
+                                json!({"commandId": cmd, "status": "accepted", "turnId": cmd, "startedNewTurn": true, "disposition": "started"}),
+                            )
+                            .await;
+                        }
+                        "fast-rekey-with-started" => {
+                            let turn = "srv-fast-1";
+                            notify(
+                                &mut write,
+                                "turn/started",
+                                json!({"sessionId": TEST_SESSION_ID, "turnId": turn, "commandId": cmd}),
+                            )
+                            .await;
+                            notify(
+                                &mut write,
+                                "session/tokenUsage",
+                                json!({"sessionId": TEST_SESSION_ID, "turnId": turn, "usage": {"inputTokens": 7, "outputTokens": 2, "cachedTokens": 0, "reasoningTokens": 0}}),
+                            )
+                            .await;
+                            complete(&mut write, TEST_SESSION_ID, turn, json!({"terminal": "completed"})).await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            answer(
+                                &mut write,
+                                &id,
+                                json!({"commandId": cmd, "status": "accepted", "turnId": turn, "startedNewTurn": true, "disposition": "started"}),
+                            )
+                            .await;
+                        }
+                        "fast-rekey-no-started" => {
+                            let turn = "srv-fast-2";
+                            notify(
+                                &mut write,
+                                "session/tokenUsage",
+                                json!({"sessionId": TEST_SESSION_ID, "turnId": turn, "usage": {"inputTokens": 9, "outputTokens": 4, "cachedTokens": 0, "reasoningTokens": 0}}),
+                            )
+                            .await;
+                            complete(&mut write, TEST_SESSION_ID, turn, json!({"terminal": "completed"})).await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            answer(
+                                &mut write,
+                                &id,
+                                json!({"commandId": cmd, "status": "accepted", "turnId": turn, "startedNewTurn": true, "disposition": "started"}),
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        },
+        async |cx, _seen| {
+            let session = open(&cx).await;
+            let r1 = cx
+                .send_request(prompt(&session, "fast-same-id"))
+                .block_task()
+                .await?;
+            assert_eq!(r1.stop_reason, StopReason::EndTurn);
+
+            let r2 = cx
+                .send_request(prompt(&session, "fast-rekey-with-started"))
+                .block_task()
+                .await?;
+            assert_eq!(r2.stop_reason, StopReason::EndTurn);
+            assert_eq!(r2.usage.as_ref().unwrap().input_tokens, 7);
+
+            let r3 = cx
+                .send_request(prompt(&session, "fast-rekey-no-started"))
+                .block_task()
+                .await?;
+            assert_eq!(r3.stop_reason, StopReason::EndTurn);
+            assert_eq!(r3.usage.as_ref().unwrap().input_tokens, 9);
+            // Give any stray spawned interrupt task a chance to fire before checking.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(())
+        },
+    )
+    .await;
+    assert!(
+        seen.asked("turn/interrupt").is_empty(),
+        "fast completed turns must never trigger a stray turn/interrupt: {:?}",
+        seen.asked("turn/interrupt")
+    );
+}
+
+#[tokio::test]
+async fn per_session_fifo_orders_set_mode_before_prompt_and_serializes_mode_switches() {
+    // Round 2 item 4: (a) set_mode followed immediately by prompt must deliver
+    // session/setApprovalMode before turn/start; (b) two quick set_mode calls with
+    // --disable-sandbox must never interleave and must leave the host on :ask-me.
+    let seen = with_custom_host(
+        bridge::BridgeOptions {
+            disable_sandbox: true,
+        },
+        |io, seen| async move {
+            let (read, write) = tokio::io::split(io);
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let mut lines = BufReader::new(read).lines();
+            let mut first_profile_delayed = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host.lock().unwrap().push((method.to_string(), params.clone()));
+                {
+                    let mut w = write.lock().await;
+                    if answer_standard_setup(&mut *w, method, &id, &params).await {
+                        continue;
+                    }
+                }
+                match method {
+                    "session/setApprovalMode" => {
+                        let write_bg = write.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            let mut w = write_bg.lock().await;
+                            answer(
+                                &mut *w,
+                                &id,
+                                json!({"commandId": params["commandId"], "status": "accepted"}),
+                            )
+                            .await;
+                        });
+                    }
+                    "session/setPermissionProfile" => {
+                        let profile = params["profileId"].as_str().unwrap_or(":ask-me").to_string();
+                        let axis = if profile == ":unrestricted" {
+                            "allowAll"
+                        } else {
+                            "onRequest"
+                        };
+                        let delay = if !first_profile_delayed && profile == ":unrestricted" {
+                            first_profile_delayed = true;
+                            Duration::from_millis(50)
+                        } else {
+                            Duration::from_millis(5)
+                        };
+                        let write_bg = write.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            let mut w = write_bg.lock().await;
+                            notify(
+                                &mut *w,
+                                "session/permissionProfileChanged",
+                                json!({"sessionId": TEST_SESSION_ID, "profileId": profile}),
+                            )
+                            .await;
+                            answer(
+                                &mut *w,
+                                &id,
+                                json!({
+                                    "commandId": params["commandId"],
+                                    "status": "accepted",
+                                    "permissionState": {
+                                        "profileId": profile,
+                                        "axes": {"approval": axis}
+                                    }
+                                }),
+                            )
+                            .await;
+                        });
+                    }
+                    "turn/start" => {
+                        let cmd = params["commandId"].as_str().unwrap().to_string();
+                        let mut w = write.lock().await;
+                        answer(
+                            &mut *w,
+                            &id,
+                            json!({"commandId": cmd, "status": "accepted", "turnId": cmd, "startedNewTurn": true, "disposition": "started"}),
+                        )
+                        .await;
+                        complete(&mut *w, TEST_SESSION_ID, &cmd, json!({"terminal": "completed"})).await;
+                    }
+                    _ => {}
+                }
+            }
+        },
+        async |cx, _seen| {
+            let session = open(&cx).await;
+            // Fire two quick set_mode calls (allowAll then onRequest) plus a prompt back-to-back.
+            let m1 = cx.send_request(SetSessionModeRequest::new(session.clone(), "allowAll"));
+            let m2 = cx.send_request(SetSessionModeRequest::new(session.clone(), "onRequest"));
+            let p1 = cx.send_request(prompt(&session, "after tighten"));
+            let r1 = m1.block_task().await?;
+            let r2 = m2.block_task().await?;
+            let rp = p1.block_task().await?;
+            assert_eq!(rp.stop_reason, StopReason::EndTurn);
+            assert_eq!(r1.meta.as_ref().unwrap()["muse"]["permissionProfile"], ":unrestricted");
+            assert_eq!(r2.meta.as_ref().unwrap()["muse"]["permissionProfile"], ":ask-me");
+            Ok(())
+        },
+    )
+    .await;
+
+    let methods: Vec<String> = seen
+        .host
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| {
+            matches!(
+                m.as_str(),
+                "session/setApprovalMode" | "session/setPermissionProfile" | "turn/start"
+            )
+        })
+        .map(|(m, p)| {
+            let detail = p
+                .get("mode")
+                .or_else(|| p.get("profileId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("{m}:{detail}")
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "session/setApprovalMode:allowAll",
+            "session/setPermissionProfile::unrestricted",
+            "session/setPermissionProfile::ask-me",
+            "session/setApprovalMode:onRequest",
+            "turn/start:",
+        ],
+        "FIFO per-session order must prevent interleaving and place turn/start last"
+    );
+}
+
+#[tokio::test]
+async fn loosening_to_allow_all_with_disable_sandbox_does_not_snap_back() {
+    // Round 2 item 5: when loosening to Allow all with --disable-sandbox,
+    // session/permissionProfileChanged(":unrestricted") lands before the reply to
+    // session/setPermissionProfile and must NOT snap back to :ask-me.
+    let seen = with_custom_host(
+        bridge::BridgeOptions {
+            disable_sandbox: true,
+        },
+        |io, seen| async move {
+            let (read, mut write) = tokio::io::split(io);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), params.clone()));
+                if answer_standard_setup(&mut write, method, &id, &params).await {
+                    continue;
+                }
+                match method {
+                    "session/setApprovalMode" => {
+                        notify(
+                            &mut write,
+                            "session/approvalModeChanged",
+                            json!({"sessionId": TEST_SESSION_ID, "mode": params["mode"]}),
+                        )
+                        .await;
+                        answer(
+                            &mut write,
+                            &id,
+                            json!({"commandId": params["commandId"], "status": "accepted"}),
+                        )
+                        .await;
+                    }
+                    "session/setPermissionProfile" => {
+                        let profile = params["profileId"].as_str().unwrap();
+                        let axis = if profile == ":unrestricted" {
+                            "allowAll"
+                        } else {
+                            "onRequest"
+                        };
+                        // Real Muse emits permissionProfileChanged BEFORE the RPC reply.
+                        notify(
+                            &mut write,
+                            "session/permissionProfileChanged",
+                            json!({"sessionId": TEST_SESSION_ID, "profileId": profile}),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        answer(
+                            &mut write,
+                            &id,
+                            json!({
+                                "commandId": params["commandId"],
+                                "status": "accepted",
+                                "permissionState": {
+                                    "profileId": profile,
+                                    "axes": {"approval": axis}
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        },
+        async |cx, _seen| {
+            let session = open(&cx).await;
+            let resp = cx
+                .send_request(SetSessionModeRequest::new(session, "allowAll"))
+                .block_task()
+                .await?;
+            let meta = resp.meta.expect("set_mode response carries posture _meta");
+            assert_eq!(meta["muse"]["permissionProfile"], ":unrestricted");
+            assert_eq!(meta["muse"]["approvalAxis"], "allowAll");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(())
+        },
+    )
+    .await;
+    let profiles: Vec<String> = seen
+        .asked("session/setPermissionProfile")
+        .into_iter()
+        .map(|p| p["profileId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        profiles,
+        vec![":unrestricted"],
+        "loosening to Allow all must stick and never snap back to :ask-me"
+    );
+}
+
+#[tokio::test]
+async fn permission_profile_changed_reads_real_axes_for_custom_and_null_profiles() {
+    // Round 2 item 6:
+    // (a) Moving from :unrestricted (allowAll axis) to custom "managed-safe" (whose
+    //     real axis from session/read is onRequest) must clear the stale allowAll axis,
+    //     allow subsequent mode=onRequest without rewriting it to allowAll, and NOT force :ask-me.
+    // (b) Moving to custom "custom-yolo" or profileId: null whose real axis is allowAll
+    //     while under onRequest must read axes via session/read and re-tighten to :ask-me.
+    let seen = with_custom_host(
+        bridge::BridgeOptions {
+            disable_sandbox: true,
+        },
+        |io, seen| async move {
+            let (read, mut write) = tokio::io::split(io);
+            let mut lines = BufReader::new(read).lines();
+            let mut read_count = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host.lock().unwrap().push((method.to_string(), params.clone()));
+                if answer_standard_setup(&mut write, method, &id, &params).await {
+                    continue;
+                }
+                match method {
+                    "turn/start" => {
+                        let cmd = params["commandId"].as_str().unwrap().to_string();
+                        let text = params["input"][0]["text"].as_str().unwrap_or_default();
+                        answer(
+                            &mut write,
+                            &id,
+                            json!({"commandId": cmd, "status": "accepted", "turnId": cmd, "startedNewTurn": true, "disposition": "started"}),
+                        )
+                        .await;
+                        match text {
+                            "trigger-managed-safe" => {
+                                notify(
+                                    &mut write,
+                                    "session/permissionProfileChanged",
+                                    json!({"sessionId": TEST_SESSION_ID, "profileId": "managed-safe"}),
+                                )
+                                .await;
+                            }
+                            "trigger-mode-on-request" => {
+                                notify(
+                                    &mut write,
+                                    "session/approvalModeChanged",
+                                    json!({"sessionId": TEST_SESSION_ID, "mode": "onRequest"}),
+                                )
+                                .await;
+                            }
+                            "trigger-custom-yolo" => {
+                                notify(
+                                    &mut write,
+                                    "session/permissionProfileChanged",
+                                    json!({"sessionId": TEST_SESSION_ID, "profileId": "custom-yolo"}),
+                                )
+                                .await;
+                            }
+                            "trigger-null-yolo" => {
+                                notify(
+                                    &mut write,
+                                    "session/permissionProfileChanged",
+                                    json!({"sessionId": TEST_SESSION_ID, "profileId": null}),
+                                )
+                                .await;
+                            }
+                            _ => {}
+                        }
+                        complete(&mut write, TEST_SESSION_ID, &cmd, json!({"terminal": "completed"})).await;
+                    }
+                    "session/setApprovalMode" => {
+                        answer(
+                            &mut write,
+                            &id,
+                            json!({"commandId": params["commandId"], "status": "accepted"}),
+                        )
+                        .await;
+                    }
+                    "session/read" => {
+                        assert_eq!(params["excludeItems"], true);
+                        read_count += 1;
+                        let (profile, axis) = match read_count {
+                            1 => (json!("managed-safe"), "onRequest"),
+                            2 => (json!("custom-yolo"), "allowAll"),
+                            _ => (Value::Null, "allowAll"),
+                        };
+                        let mut s = session_object(TEST_SESSION_ID);
+                        s["permissionState"] = json!({
+                            "profileId": profile,
+                            "axes": {"approval": axis}
+                        });
+                        answer(&mut write, &id, json!({"session": s})).await;
+                    }
+                    "session/setPermissionProfile" => {
+                        let profile = params["profileId"].as_str().unwrap();
+                        let axis = if profile == ":unrestricted" {
+                            "allowAll"
+                        } else {
+                            "onRequest"
+                        };
+                        answer(
+                            &mut write,
+                            &id,
+                            json!({
+                                "commandId": params["commandId"],
+                                "status": "accepted",
+                                "permissionState": {
+                                    "profileId": profile,
+                                    "axes": {"approval": axis}
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        },
+        async |cx, seen| {
+            let session = open(&cx).await;
+            // Seed a real allowAll axis via :unrestricted first.
+            cx.send_request(SetSessionModeRequest::new(session.clone(), "allowAll"))
+                .block_task()
+                .await?;
+            assert_eq!(seen.asked("session/setPermissionProfile").len(), 1);
+
+            // Case (a): move from :unrestricted to custom "managed-safe" (real axis: onRequest).
+            cx.send_request(prompt(&session, "trigger-managed-safe"))
+                .block_task()
+                .await?;
+            for _ in 0..50 {
+                if !seen.asked("session/read").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Now host reports approvalMode=onRequest: must NOT be clobbered to allowAll by stale axis!
+            cx.send_request(prompt(&session, "trigger-mode-on-request"))
+                .block_task()
+                .await?;
+            for _ in 0..50 {
+                let saw_on_req = seen.updates.lock().unwrap().iter().any(|u| {
+                    matches!(u, SessionUpdate::CurrentModeUpdate(m) if m.current_mode_id.0.as_ref() == "onRequest")
+                });
+                if saw_on_req {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                seen.updates.lock().unwrap().iter().any(|u| {
+                    matches!(u, SessionUpdate::CurrentModeUpdate(m) if m.current_mode_id.0.as_ref() == "onRequest")
+                }),
+                "stale allowAll axis must not override onRequest after moving to managed-safe"
+            );
+            assert_eq!(
+                seen.asked("session/setPermissionProfile").len(),
+                1,
+                "managed-safe with onRequest axis must not be overwritten with :ask-me"
+            );
+
+            // Case (b): trigger custom-yolo (real axis allowAll) under onRequest -> re-tightens to :ask-me.
+            cx.send_request(prompt(&session, "trigger-custom-yolo"))
+                .block_task()
+                .await?;
+            for _ in 0..50 {
+                if seen.asked("session/setPermissionProfile").len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(seen.asked("session/setPermissionProfile").len(), 2);
+            assert_eq!(seen.asked("session/setPermissionProfile")[1]["profileId"], ":ask-me");
+
+            // Case (c): trigger profileId: null (real axis allowAll) under onRequest -> re-tightens to :ask-me.
+            cx.send_request(prompt(&session, "trigger-null-yolo"))
+                .block_task()
+                .await?;
+            for _ in 0..50 {
+                if seen.asked("session/setPermissionProfile").len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(seen.asked("session/setPermissionProfile").len(), 3);
+            assert_eq!(seen.asked("session/setPermissionProfile")[2]["profileId"], ":ask-me");
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(seen.asked("session/read").len(), 3);
+}
+
+#[tokio::test]
+async fn session_closed_does_not_turn_uncancelled_prompts_into_cancelled() {
+    // Round 2 item 7a: session/closed fails submitted prompts with an error (not Cancelled),
+    // and leaves unsubmitted prompts queued behind a gate free to auto-resume on sessionNotLoaded.
+    let seen = with_custom_host(
+        bridge::BridgeOptions::default(),
+        |io, seen| async move {
+            let (read, write) = tokio::io::split(io);
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let mut lines = BufReader::new(read).lines();
+            let mut closed_once = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host.lock().unwrap().push((method.to_string(), params.clone()));
+                {
+                    let mut w = write.lock().await;
+                    if answer_standard_setup(&mut *w, method, &id, &params).await {
+                        continue;
+                    }
+                }
+                match method {
+                    "session/setApprovalMode" => {
+                        // While set_mode holds the per-session gate, emit session/closed so
+                        // the queued prompt behind it is unsubmitted when session/closed lands.
+                        let write_bg = write.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            {
+                                let mut w = write_bg.lock().await;
+                                notify(
+                                    &mut *w,
+                                    "session/closed",
+                                    json!({"sessionId": TEST_SESSION_ID}),
+                                )
+                                .await;
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let mut w = write_bg.lock().await;
+                            answer(
+                                &mut *w,
+                                &id,
+                                json!({"commandId": params["commandId"], "status": "accepted"}),
+                            )
+                            .await;
+                        });
+                    }
+                    "session/resume" => {
+                        let mut w = write.lock().await;
+                        answer(
+                            &mut *w,
+                            &id,
+                            json!({
+                                "commandId": params["commandId"],
+                                "status": "accepted",
+                                "session": session_object(TEST_SESSION_ID),
+                                "history": {"items": []},
+                                "pendingRequests": []
+                            }),
+                        )
+                        .await;
+                    }
+                    "turn/start" => {
+                        let text = params["input"][0]["text"].as_str().unwrap_or_default();
+                        let cmd = params["commandId"].as_str().unwrap().to_string();
+                        let mut w = write.lock().await;
+                        if text == "queued-during-close" && !closed_once {
+                            closed_once = true;
+                            line_out(
+                                &mut *w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32010,
+                                        "message": "session is not loaded",
+                                        "data": {"kind": "sessionNotLoaded"}
+                                    }
+                                }),
+                            )
+                            .await;
+                        } else if text == "submitted-then-closed" {
+                            answer(
+                                &mut *w,
+                                &id,
+                                json!({"commandId": cmd, "status": "accepted", "turnId": cmd, "startedNewTurn": true, "disposition": "started"}),
+                            )
+                            .await;
+                            notify(
+                                &mut *w,
+                                "session/closed",
+                                json!({"sessionId": TEST_SESSION_ID}),
+                            )
+                            .await;
+                        } else {
+                            answer(
+                                &mut *w,
+                                &id,
+                                json!({"commandId": cmd, "status": "accepted", "turnId": cmd, "startedNewTurn": true, "disposition": "started"}),
+                            )
+                            .await;
+                            complete(&mut *w, TEST_SESSION_ID, &cmd, json!({"terminal": "completed"})).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        },
+        async |cx, _seen| {
+            let session = open(&cx).await;
+            // Part 1: unsubmitted prompt queued behind set_mode while session/closed arrives.
+            let m = cx.send_request(SetSessionModeRequest::new(session.clone(), "promptUnmatched"));
+            let p = cx.send_request(prompt(&session, "queued-during-close"));
+            m.block_task().await?;
+            let resp = p.block_task().await?;
+            assert_eq!(
+                resp.stop_reason,
+                StopReason::EndTurn,
+                "unsubmitted prompt must auto-resume after session/closed instead of returning Cancelled"
+            );
+
+            // Part 2: submitted prompt interrupted by session/closed returns an error, not Cancelled.
+            let err = cx
+                .send_request(prompt(&session, "submitted-then-closed"))
+                .block_task()
+                .await
+                .expect_err("submitted prompt must fail when session closes");
+            assert!(
+                err.message.contains("closed"),
+                "expected session closed error, got: {err:?}"
+            );
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(seen.asked("session/resume").len(), 1);
+}
+
+#[tokio::test]
+async fn overlapping_resume_placeholder_cleanup_keeps_good_session_and_rejects_placeholder_prompts()
+{
+    // Round 2 item 7b: overlapping session/resume calls for one id must not let a
+    // failing first call delete the second call's adopted session, and a prompt aimed
+    // at an in-flight placeholder must fail with unknown_session rather than keeping
+    // the placeholder alive.
+    let (r1_arrived_tx, r1_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_r1_tx, release_r1_rx) = tokio::sync::oneshot::channel::<()>();
+    let r1_arrived_tx = Arc::new(Mutex::new(Some(r1_arrived_tx)));
+    let release_r1_rx = Arc::new(tokio::sync::Mutex::new(Some(release_r1_rx)));
+
+    with_custom_host(
+        bridge::BridgeOptions::default(),
+        move |io, seen| async move {
+            let (read, write) = tokio::io::split(io);
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let mut lines = BufReader::new(read).lines();
+            let mut resume_calls = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host.lock().unwrap().push((method.to_string(), params.clone()));
+                {
+                    let mut w = write.lock().await;
+                    if answer_standard_setup(&mut *w, method, &id, &params).await {
+                        continue;
+                    }
+                }
+                match method {
+                    "session/resume" => {
+                        resume_calls += 1;
+                        if resume_calls == 1 {
+                            if let Some(tx) = r1_arrived_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let write_bg = write.clone();
+                            let release_bg = release_r1_rx.clone();
+                            tokio::spawn(async move {
+                                if let Some(rx) = release_bg.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                                let mut w = write_bg.lock().await;
+                                line_out(
+                                    &mut *w,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {"code": -32603, "message": "first resume failed", "data": {"kind": "internal"}}
+                                    }),
+                                )
+                                .await;
+                            });
+                        } else {
+                            let mut w = write.lock().await;
+                            answer(
+                                &mut *w,
+                                &id,
+                                json!({
+                                    "commandId": params["commandId"],
+                                    "status": "accepted",
+                                    "session": session_object(STORED_SESSION_ID),
+                                    "history": {"items": []},
+                                    "pendingRequests": []
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                    "turn/start" => {
+                        let cmd = params["commandId"].as_str().unwrap().to_string();
+                        let sid = params["sessionId"].as_str().unwrap().to_string();
+                        let mut w = write.lock().await;
+                        answer(
+                            &mut *w,
+                            &id,
+                            json!({"commandId": cmd, "status": "accepted", "turnId": cmd, "startedNewTurn": true, "disposition": "started"}),
+                        )
+                        .await;
+                        complete(&mut *w, &sid, &cmd, json!({"terminal": "completed"})).await;
+                    }
+                    _ => {}
+                }
+            }
+        },
+        async |cx, _seen| {
+            initialize(&cx).await;
+            let r1 = cx.send_request(ResumeSessionRequest::new(
+                STORED_SESSION_ID,
+                std::env::temp_dir(),
+            ));
+            r1_arrived_rx.await.unwrap();
+
+            // A prompt sent while only the placeholder exists must be rejected as unknown session.
+            let placeholder_err = cx
+                .send_request(prompt(STORED_SESSION_ID, "too early"))
+                .block_task()
+                .await
+                .expect_err("prompt against an unadopted placeholder must fail");
+            assert_eq!(placeholder_err.code, ErrorCode::InvalidParams);
+
+            // Second overlapping resume succeeds and adopts the session.
+            cx.send_request(ResumeSessionRequest::new(
+                STORED_SESSION_ID,
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await?;
+
+            // Now let the first resume fail; it must NOT delete the adopted session!
+            let _ = release_r1_tx.send(());
+            assert!(r1.block_task().await.is_err());
+
+            // The adopted session must still work.
+            let resp = cx
+                .send_request(prompt(STORED_SESSION_ID, "still alive"))
+                .block_task()
+                .await?;
+            assert_eq!(resp.stop_reason, StopReason::EndTurn);
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn backgrounded_tool_completing_after_turn_completed_emits_update_not_reannounce() {
+    // Round 2 item 7c: a backgrounded tool call that stays inProgress past
+    // turn/completed must emit ToolCallUpdate (not a second ToolCall) when its
+    // late item/completed arrives.
+    let (emit_late_tx, emit_late_rx) = tokio::sync::oneshot::channel::<()>();
+    let emit_late_rx = Arc::new(tokio::sync::Mutex::new(Some(emit_late_rx)));
+
+    let seen = with_custom_host(
+        bridge::BridgeOptions::default(),
+        move |io, seen| async move {
+            let (read, write) = tokio::io::split(io);
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let params = msg["params"].clone();
+                seen.host.lock().unwrap().push((method.to_string(), params.clone()));
+                {
+                    let mut w = write.lock().await;
+                    if answer_standard_setup(&mut *w, method, &id, &params).await {
+                        continue;
+                    }
+                }
+                if method == "turn/start" {
+                    let cmd = params["commandId"].as_str().unwrap().to_string();
+                    {
+                        let mut w = write.lock().await;
+                        answer(
+                            &mut *w,
+                            &id,
+                            json!({"commandId": cmd, "status": "accepted", "turnId": cmd, "startedNewTurn": true, "disposition": "started"}),
+                        )
+                        .await;
+                        notify(
+                            &mut *w,
+                            "turn/started",
+                            json!({"sessionId": TEST_SESSION_ID, "turnId": cmd}),
+                        )
+                        .await;
+                        item(
+                            &mut *w,
+                            TEST_SESSION_ID,
+                            "item/started",
+                            json!({
+                                "itemId": "bg-tool-1",
+                                "turnId": cmd,
+                                "kind": "toolCall",
+                                "status": "inProgress",
+                                "tool": "shell",
+                                "args": "{\"command\":\"sleep 1\"}",
+                                "background": true,
+                                "backgroundStatus": "running"
+                            }),
+                        )
+                        .await;
+                        complete(&mut *w, TEST_SESSION_ID, &cmd, json!({"terminal": "completed"})).await;
+                    }
+                    let write_bg = write.clone();
+                    let rx_bg = emit_late_rx.clone();
+                    tokio::spawn(async move {
+                        if let Some(rx) = rx_bg.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        let mut w = write_bg.lock().await;
+                        item(
+                            &mut *w,
+                            TEST_SESSION_ID,
+                            "item/completed",
+                            json!({
+                                "itemId": "bg-tool-1",
+                                "turnId": cmd,
+                                "kind": "toolCall",
+                                "status": "completed",
+                                "tool": "shell",
+                                "args": "{\"command\":\"sleep 1\"}",
+                                "output": "bg done",
+                                "background": true,
+                                "backgroundStatus": "completed"
+                            }),
+                        )
+                        .await;
+                    });
+                }
+            }
+        },
+        async |cx, seen| {
+            let session = open(&cx).await;
+            let resp = cx
+                .send_request(prompt(&session, "run bg"))
+                .block_task()
+                .await?;
+            assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+            // Now emit the late background completion after turn/completed has pruned the turn.
+            let _ = emit_late_tx.send(());
+            for _ in 0..50 {
+                let has_update = seen.updates.lock().unwrap().iter().any(|u| {
+                    matches!(u, SessionUpdate::ToolCallUpdate(upd) if upd.tool_call_id.0.as_ref() == "bg-tool-1" && upd.fields.status == Some(ToolCallStatus::Completed))
+                });
+                if has_update {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        },
+    )
+    .await;
+
+    let updates = seen.updates.lock().unwrap();
+    let announcements = updates
+        .iter()
+        .filter(|u| matches!(u, SessionUpdate::ToolCall(tc) if tc.tool_call_id.0.as_ref() == "bg-tool-1"))
+        .count();
+    let completions = updates
+        .iter()
+        .filter(|u| matches!(u, SessionUpdate::ToolCallUpdate(upd) if upd.tool_call_id.0.as_ref() == "bg-tool-1" && upd.fields.status == Some(ToolCallStatus::Completed)))
+        .count();
+    assert_eq!(
+        announcements, 1,
+        "backgrounded tool must be announced once, not re-announced after turn/completed"
+    );
+    assert_eq!(
+        completions, 1,
+        "late background completion must arrive as ToolCallUpdate"
+    );
 }
