@@ -7,14 +7,15 @@
 //! is interrupted or steered, `login` fails for want of a login.
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AuthMethod, CancelNotification, ContentBlock, ErrorCode, InitializeRequest, InitializeResponse,
     LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
     PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionModeRequest, StopReason, ToolCallStatus,
 };
-use agent_client_protocol::{ByteStreams, Client, ConnectionTo, Responder, UntypedMessage};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{ByteStreams, Client, UntypedMessage};
 use muse_acp::{bridge, msp::Msp};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -98,7 +99,7 @@ where
     let permissions = seen.permissions.clone();
     let body_seen = seen.clone();
     let run = Client
-        .builder()
+        .v1()
         .on_receive_notification(
             move |notification: SessionNotification, _cx| {
                 let updates = updates.clone();

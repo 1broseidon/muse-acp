@@ -1,10 +1,300 @@
 //! Muse Code as an Agent Client Protocol agent.
 //!
 //! [`msp`] is a client for the Muse Session Protocol that `muse serve` speaks;
-//! [`bridge`] is the ACP agent in front of it. The binary wires the two to
-//! stdin, stdout and a `muse serve` child; the tests wire them to in-memory
-//! pipes.
+//! [`bridge`] is the ACP agent in front of it. [`parse`] and [`run`] are the
+//! process entry point used both by the standalone `muse-acp` binary and by
+//! hosts (such as Hotline) that embed the adapter as a library.
 
 pub mod bridge;
 pub mod msp;
 mod translate;
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+/// Usage text printed for `--help` and on CLI argument errors.
+pub const USAGE: &str = "\
+muse-acp: Muse Code over the Agent Client Protocol
+
+Usage:
+  muse-acp [OPTIONS] [-- <muse serve arguments>...]
+  muse-acp [OPTIONS] login
+
+With no command, serves ACP on stdin and stdout, backed by `muse serve`.
+Arguments after `--` go to `muse serve` as they are, for example
+`-- --provider meta --model muse-spark-1.3` or `-- --disable-sandbox`.
+
+`login` runs `muse login`, which an ACP client offers as its sign-in.
+
+Options:
+  --muse <PATH>      The muse executable (default: `muse` on PATH)
+  -c <KEY=VALUE>     Pass a config override to `muse serve` (repeatable)
+  --trust-workspace  Pass `--trust-workspace` to `muse serve`
+  -h, --help         Print this help
+  -V, --version      Print the version";
+
+/// Parsed launch options shared by [`Command::Serve`] and [`Command::Login`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub muse: PathBuf,
+    pub settings: Vec<(String, String)>,
+    pub trust_workspace: bool,
+    pub serve_args: Vec<String>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            muse: PathBuf::from("muse"),
+            settings: Vec::new(),
+            trust_workspace: false,
+            serve_args: Vec::new(),
+        }
+    }
+}
+
+impl Options {
+    /// Arguments passed to `muse serve` (excluding the `serve` subcommand itself).
+    pub(crate) fn serve_argv(&self) -> Vec<String> {
+        let mut argv = Vec::new();
+        for (key, value) in &self.settings {
+            argv.push("-c".to_string());
+            argv.push(format!("{key}={value}"));
+        }
+        if self.trust_workspace {
+            argv.push("--trust-workspace".to_string());
+        }
+        argv.extend(self.serve_args.iter().cloned());
+        argv
+    }
+}
+
+/// Top-level command selected from CLI arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Serve(Options),
+    Login(Options),
+    Version,
+    Help,
+}
+
+/// Parses command-line arguments (without argv[0]).
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+    let mut options = Options::default();
+    let mut login = false;
+    let mut args = args.into_iter();
+    while let Some(raw) = args.next() {
+        let Some(arg) = raw.to_str() else {
+            return Err(format!("non-UTF-8 argument `{}`", raw.to_string_lossy()));
+        };
+        match arg {
+            "--muse" => match args.next() {
+                Some(path) => options.muse = PathBuf::from(path),
+                None => return Err("--muse needs a path".to_string()),
+            },
+            "-c" => match args.next() {
+                Some(raw_setting) => {
+                    let Some(setting) = raw_setting.to_str() else {
+                        return Err("-c setting must be valid UTF-8".to_string());
+                    };
+                    let Some((key, value)) = setting.split_once('=') else {
+                        return Err(format!("-c expects KEY=VALUE, got `{setting}`"));
+                    };
+                    if key.is_empty() {
+                        return Err(format!("-c key must not be empty in `{setting}`"));
+                    }
+                    options.settings.push((key.to_string(), value.to_string()));
+                }
+                None => return Err("-c needs KEY=VALUE".to_string()),
+            },
+            "--trust-workspace" => options.trust_workspace = true,
+            "login" => login = true,
+            "--" => {
+                for tail in args.by_ref() {
+                    let Some(s) = tail.to_str() else {
+                        return Err(format!(
+                            "non-UTF-8 argument after `--`: `{}`",
+                            tail.to_string_lossy()
+                        ));
+                    };
+                    options.serve_args.push(s.to_string());
+                }
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+    if login {
+        Ok(Command::Login(options))
+    } else {
+        Ok(Command::Serve(options))
+    }
+}
+
+/// Runs a whole `muse-acp` process body on the current thread: builds its own
+/// multi-thread tokio runtime, serves ACP on stdin/stdout, and returns the
+/// process exit code.
+pub fn run(command: Command) -> ExitCode {
+    match command {
+        Command::Help => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Command::Version => {
+            println!("muse-acp {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Command::Login(options) => run_login(&options.muse),
+        Command::Serve(options) => {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(error) => {
+                    eprintln!("muse-acp: could not start runtime: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(run_serve(options))
+        }
+    }
+}
+
+async fn run_serve(options: Options) -> ExitCode {
+    let serve_args = options.serve_argv();
+    let (mut child, msp, events) = match msp::spawn(&options.muse, &serve_args) {
+        Ok(started) => started,
+        Err(error) => {
+            eprintln!(
+                "muse-acp: could not start `{} serve`: {error}. Install Muse Code, or pass --muse <PATH>.",
+                options.muse.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let served = bridge::serve(agent_client_protocol::Stdio::new(), msp, events).await;
+    // The bridge has dropped its end of the host's stdin, which is how
+    // `muse serve` is told to shut down; it gets a moment to do so cleanly.
+    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("muse-acp: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `muse login`, run in the terminal the client opened for it. The child
+/// inherits that terminal, so its browser code and prompts are the person's.
+fn run_login(muse: &Path) -> ExitCode {
+    match std::process::Command::new(muse)
+        .arg("login")
+        .env_remove("META_API_KEY")
+        .status()
+    {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!(
+                "muse-acp: could not run `{} login`: {error}",
+                muse.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_strs(args: &[&str]) -> Result<Command, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn parse_defaults_to_serve() {
+        assert_eq!(parse_strs(&[]), Ok(Command::Serve(Options::default())));
+    }
+
+    #[test]
+    fn parse_login_and_muse_path() {
+        let cmd = parse_strs(&["--muse", "/opt/muse/bin/muse", "login"]).unwrap();
+        assert_eq!(
+            cmd,
+            Command::Login(Options {
+                muse: PathBuf::from("/opt/muse/bin/muse"),
+                ..Options::default()
+            })
+        );
+    }
+
+    #[test]
+    fn parse_repeated_settings_trust_and_passthrough() {
+        let cmd = parse_strs(&[
+            "-c",
+            r#"reasoning_effort="high""#,
+            "-c",
+            "foo=bar=baz",
+            "--trust-workspace",
+            "--",
+            "--provider",
+            "echo",
+        ])
+        .unwrap();
+        assert_eq!(
+            cmd,
+            Command::Serve(Options {
+                muse: PathBuf::from("muse"),
+                settings: vec![
+                    ("reasoning_effort".to_string(), r#""high""#.to_string()),
+                    ("foo".to_string(), "bar=baz".to_string()),
+                ],
+                trust_workspace: true,
+                serve_args: vec!["--provider".to_string(), "echo".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn parse_settings_before_login() {
+        let cmd = parse_strs(&["-c", r#"reasoning_effort="high""#, "login"]).unwrap();
+        assert_eq!(
+            cmd,
+            Command::Login(Options {
+                muse: PathBuf::from("muse"),
+                settings: vec![("reasoning_effort".to_string(), r#""high""#.to_string())],
+                trust_workspace: false,
+                serve_args: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_version_and_help() {
+        assert_eq!(parse_strs(&["--version"]), Ok(Command::Version));
+        assert_eq!(parse_strs(&["-V"]), Ok(Command::Version));
+        assert_eq!(parse_strs(&["--help"]), Ok(Command::Help));
+        assert_eq!(parse_strs(&["-h"]), Ok(Command::Help));
+    }
+
+    #[test]
+    fn parse_rejects_bad_flags() {
+        assert!(parse_strs(&["--muse"]).is_err());
+        assert!(parse_strs(&["-c"]).is_err());
+        assert!(parse_strs(&["-c", "noequals"]).is_err());
+        assert!(parse_strs(&["-c", "=val"]).is_err());
+        assert!(parse_strs(&["--bogus"]).is_err());
+    }
+}

@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Nightly run to catch Muse protocol/schema drift once live Muse installs are enabled (Q8).
+    - cron: "0 9 * * *"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MUSE_NO_AUTO_UPDATE: "1"
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+      # Q8: Automated installs of Muse Code from dev.meta.ai are switched off
+      # until approved. Change `if: ${{ false }}` below to `if: ${{ true }}` to
+      # enable installing Muse and running echo-mode live tests (and nightly
+      # schema drift checks) on Linux and macOS runners.
+      - name: Install Muse Code (switched off pending Q8 approval)
+        if: ${{ false }}
+        run: |
+          curl -fsSL https://dev.meta.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "MUSE_ACP_REQUIRE_LIVE=1" >> "$GITHUB_ENV"
+
+      - run: cargo test --locked
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --all-targets --locked
+      - run: cargo test --locked --lib --test bridge

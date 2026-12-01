@@ -8,7 +8,7 @@
 //! transcript remembers what it has already sent per item, so each byte the
 //! person reads goes out once whether it arrived as a delta or a revision.
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, MessageId, PermissionOption, PermissionOptionKind, Plan, PlanEntry,
     PlanEntryPriority, PlanEntryStatus, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigSelectOption, SessionMode, SessionModeState, SessionUpdate, ToolCall,
@@ -585,9 +585,9 @@ pub fn add_usage(total: Option<Usage>, params: &Value) -> Option<Usage> {
 /// name. MSP carries stdio and streamable HTTP; an SSE server has no MSP
 /// transport and is dropped with a note on stderr.
 pub fn mcp_server(
-    server: &agent_client_protocol::schema::v1::McpServer,
+    server: &agent_client_protocol::v1::schema::McpServer,
 ) -> Option<(String, Value)> {
-    use agent_client_protocol::schema::v1::McpServer;
+    use agent_client_protocol::v1::schema::McpServer;
     // A granted server that fails to start should cost the session that one
     // server, not the whole conversation; Muse calls that posture optional.
     match server {
@@ -649,7 +649,7 @@ pub fn turn_input(prompt: &[ContentBlock], cwd: &Path) -> Vec<Value> {
             ContentBlock::Text(text) => text.text.clone(),
             ContentBlock::ResourceLink(link) => mention(&link.uri, cwd),
             ContentBlock::Resource(resource) => {
-                use agent_client_protocol::schema::v1::EmbeddedResourceResource;
+                use agent_client_protocol::v1::schema::EmbeddedResourceResource;
                 let EmbeddedResourceResource::TextResourceContents(contents) = &resource.resource
                 else {
                     continue;

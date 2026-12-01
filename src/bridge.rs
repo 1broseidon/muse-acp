@@ -10,9 +10,9 @@
 use crate::msp::{Event, Msp, RpcError, command_id};
 use crate::translate::{self, EFFORT_CONFIG, MODEL_CONFIG, Model, Transcript};
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodTerminal, AuthenticateRequest, AuthenticateResponse,
-    CancelNotification, ConfigOptionUpdate, ContentBlock, CurrentModeUpdate, Error, Implementation,
+    CancelNotification, ConfigOptionUpdate, ContentBlock, CurrentModeUpdate, Implementation,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
     McpCapabilities, McpServer, NewSessionRequest, NewSessionResponse, PromptCapabilities,
     PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
@@ -22,9 +22,8 @@ use agent_client_protocol::schema::v1::{
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     Usage,
 };
-use agent_client_protocol::{
-    Agent, Client, ConnectTo, ConnectionTo, JsonRpcRequest, JsonRpcResponse, Responder,
-};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, Client, ConnectTo, Error, JsonRpcRequest, JsonRpcResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -48,7 +47,7 @@ pub async fn serve(
     });
     let router = bridge.clone();
     Agent
-        .builder()
+        .v1()
         .name("muse-acp")
         .on_receive_request(
             {
