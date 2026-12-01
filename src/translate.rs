@@ -642,6 +642,27 @@ pub fn mcp_server(
 /// MSP joins a turn's text parts with nothing between them, so a client that
 /// sends its context and the person's words as separate blocks would have
 /// them run together. Neighbouring text is joined here, a paragraph apart.
+/// Maximum base64 length accepted for an image block (5 MiB).
+pub const MAX_IMAGE_BASE64_BYTES: usize = 5 * 1024 * 1024;
+
+/// Rejects prompts with any image whose base64 exceeds [`MAX_IMAGE_BASE64_BYTES`].
+pub fn validate_images(prompt: &[ContentBlock]) -> Result<(), String> {
+    let mut image_index = 0usize;
+    for block in prompt {
+        if let ContentBlock::Image(image) = block {
+            image_index += 1;
+            let len = image.data.len();
+            if len > MAX_IMAGE_BASE64_BYTES {
+                let mib = len as f64 / (1024.0 * 1024.0);
+                return Err(format!(
+                    "Image {image_index} is {mib:.1} MiB; Muse takes images up to 5 MiB."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn turn_input(prompt: &[ContentBlock], cwd: &Path) -> Vec<Value> {
     let mut parts: Vec<Value> = Vec::new();
     for block in prompt {

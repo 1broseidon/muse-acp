@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// The auth method id a client runs as `muse-acp login`.
@@ -60,6 +61,14 @@ const IGNORED_NOTIFICATIONS: &[&str] = &[
     "session/listChanged",
     "account/changed",
 ];
+
+const TIMEOUT_INITIALIZE: Duration = Duration::from_secs(30);
+const TIMEOUT_SESSION_OPEN: Duration = Duration::from_secs(60);
+const TIMEOUT_QUERY: Duration = Duration::from_secs(10);
+const TIMEOUT_SETTING: Duration = Duration::from_secs(15);
+const TIMEOUT_TURN_SUBMIT: Duration = Duration::from_secs(30);
+const TIMEOUT_CONTROL: Duration = Duration::from_secs(10);
+const TIMEOUT_CANCEL_CONFIRM: Duration = Duration::from_secs(10);
 
 /// Runs the agent until the client hangs up or the host exits.
 pub async fn serve(
@@ -259,15 +268,30 @@ struct Session {
     running: Option<String>,
     /// Prompts waiting on their turn, by turn id.
     waiting: HashMap<String, Waiter>,
+    next_waiter_order: u64,
+    /// Turns whose stop timed out; late item notifications for them are dropped.
+    abandoned: HashSet<String>,
+    /// Maps seen item ids to the turn id that produced them, for dropping late deltas.
+    item_turns: HashMap<String, String>,
     /// Approvals still open, by id, as last presented; and the stages already
     /// put to the client, so a re-issued request is not asked twice.
     approvals: HashMap<String, Value>,
     asked: HashSet<(String, i64)>,
 }
 
+impl Session {
+    fn oldest_waiter_turn(&self) -> Option<String> {
+        self.waiting
+            .iter()
+            .min_by_key(|(_, waiter)| waiter.order)
+            .map(|(turn, _)| turn.clone())
+    }
+}
+
 struct Waiter {
     done: oneshot::Sender<Ended>,
     usage: Option<Usage>,
+    order: u64,
 }
 
 /// How a turn ended, as the prompt waiting on it needs to know.
@@ -315,7 +339,7 @@ impl Bridge {
         });
         let host = self
             .msp
-            .request("initialize", client)
+            .request_within("initialize", client, TIMEOUT_INITIALIZE)
             .await
             .map_err(refused)?;
         let muse_version = host
@@ -477,7 +501,7 @@ impl Bridge {
         }
         let started = self
             .msp
-            .request("session/start", params)
+            .request_within("session/start", params, TIMEOUT_SESSION_OPEN)
             .await
             .map_err(refused)?;
         let session = started.get("session").unwrap_or(&Value::Null);
@@ -554,7 +578,7 @@ impl Bridge {
             params["config"] = config;
         }
         self.msp
-            .request("session/resume", params)
+            .request_within("session/resume", params, TIMEOUT_SESSION_OPEN)
             .await
             .map_err(refused)
     }
@@ -576,7 +600,7 @@ impl Bridge {
         // still runs the conversation on its default.
         let catalog = match self
             .msp
-            .request("model/list", json!({"sessionId": id}))
+            .request_within("model/list", json!({"sessionId": id}), TIMEOUT_QUERY)
             .await
         {
             Ok(list) => translate::models(&list),
@@ -645,6 +669,9 @@ impl Bridge {
                 std::mem::take(&mut session.roots_pending),
             )
         };
+        if let Err(message) = translate::validate_images(&request.prompt) {
+            return Err(Error::invalid_params().data(json!(message)));
+        }
         let input = translate::turn_input(&request.prompt, &opening.cwd);
         let mut command = command_id();
         let (done, ended) = oneshot::channel();
@@ -658,7 +685,10 @@ impl Bridge {
         if roots_pending {
             params["workspaceRoots"] = json!(opening.roots);
         }
-        let mut started = self.msp.request("turn/start", params.clone()).await;
+        let mut started = self
+            .msp
+            .request_within("turn/start", params.clone(), TIMEOUT_TURN_SUBMIT)
+            .await;
         // Muse unloads a session that sits idle; the conversation is still on
         // disk, so it is reopened with what it was opened with and the turn
         // asked for again. The new command id keeps any record Muse kept of
@@ -673,7 +703,10 @@ impl Bridge {
                 self.forget_waiter(&session_id, &command);
                 return Err(error);
             }
-            started = self.msp.request("turn/start", params).await;
+            started = self
+                .msp
+                .request_within("turn/start", params, TIMEOUT_TURN_SUBMIT)
+                .await;
         }
         match started {
             Ok(result) => {
@@ -717,9 +750,16 @@ impl Bridge {
 
     fn wait_for(&self, session_id: &str, turn: &str, done: oneshot::Sender<Ended>) {
         if let Some(session) = lock(&self.sessions).get_mut(session_id) {
-            session
-                .waiting
-                .insert(turn.to_string(), Waiter { done, usage: None });
+            let order = session.next_waiter_order;
+            session.next_waiter_order = order.wrapping_add(1);
+            session.waiting.insert(
+                turn.to_string(),
+                Waiter {
+                    done,
+                    usage: None,
+                    order,
+                },
+            );
         }
     }
 
@@ -741,18 +781,25 @@ impl Bridge {
     /// (`expectedTurnId`), so a line meant for one turn can never land in the
     /// next; a turn that ended first leaves the line for a prompt of its own.
     async fn steer(&self, request: SteerRequest) -> Result<SteerResponse, Error> {
-        let (running, cwd) = {
+        if let Err(message) = translate::validate_images(&request.prompt) {
+            return Err(Error::invalid_params().data(json!(message)));
+        }
+        let (target_turn, cwd) = {
             let sessions = lock(&self.sessions);
             let session = sessions
                 .get(&request.session_id)
                 .ok_or_else(|| unknown_session(&request.session_id))?;
-            (session.running.clone(), session.opening.cwd.clone())
+            let turn = session
+                .running
+                .clone()
+                .or_else(|| session.oldest_waiter_turn());
+            (turn, session.opening.cwd.clone())
         };
         let prompt_required = SteerResponse {
             outcome: "promptRequired".to_string(),
             reason: Some("noRunningTurn".to_string()),
         };
-        let Some(turn) = running else {
+        let Some(turn) = target_turn else {
             return Ok(prompt_required);
         };
         let params = json!({
@@ -761,7 +808,11 @@ impl Bridge {
             "expectedTurnId": turn,
             "input": translate::turn_input(&request.prompt, &cwd),
         });
-        match self.msp.request("turn/steer", params).await {
+        match self
+            .msp
+            .request_within("turn/steer", params, TIMEOUT_TURN_SUBMIT)
+            .await
+        {
             Ok(_) => Ok(SteerResponse {
                 outcome: "injected".to_string(),
                 reason: None,
@@ -770,15 +821,47 @@ impl Bridge {
         }
     }
 
-    async fn cancel(&self, session_id: &str) {
-        let running = lock(&self.sessions)
-            .get(session_id)
-            .and_then(|session| session.running.clone());
-        let mut params = json!({"commandId": command_id(), "sessionId": session_id});
-        if let Some(turn) = running {
-            params["turnId"] = json!(turn);
-        }
-        if let Err(error) = self.msp.request("turn/interrupt", params).await {
+    async fn cancel(self: &Arc<Self>, session_id: &str) {
+        let target = lock(&self.sessions).get(session_id).and_then(|session| {
+            session
+                .running
+                .clone()
+                .or_else(|| session.oldest_waiter_turn())
+        });
+        let Some(turn) = target else {
+            return;
+        };
+        let bridge = self.clone();
+        let sid = session_id.to_string();
+        let turn_for_timer = turn.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(TIMEOUT_CANCEL_CONFIRM).await;
+            let mut sessions = lock(&bridge.sessions);
+            let Some(session) = sessions.get_mut(&sid) else {
+                return;
+            };
+            if let Some(waiter) = session.waiting.remove(&turn_for_timer) {
+                if session.running.as_deref() == Some(turn_for_timer.as_str()) {
+                    session.running = None;
+                }
+                session.abandoned.insert(turn_for_timer.clone());
+                let _ = waiter.done.send(Ended::Cancelled);
+                eprintln!(
+                    "muse-acp: muse serve did not confirm the stop of {turn_for_timer} within {}s",
+                    TIMEOUT_CANCEL_CONFIRM.as_secs()
+                );
+            }
+        });
+        let params = json!({
+            "commandId": command_id(),
+            "sessionId": session_id,
+            "turnId": turn,
+        });
+        if let Err(error) = self
+            .msp
+            .request_within("turn/interrupt", params, TIMEOUT_CONTROL)
+            .await
+        {
             eprintln!("muse-acp: turn/interrupt failed: {error}");
         }
     }
@@ -791,7 +874,7 @@ impl Bridge {
         let mode = request.mode_id.0.to_string();
         let params = json!({"commandId": command_id(), "sessionId": session_id, "mode": mode});
         self.msp
-            .request("session/setApprovalMode", params)
+            .request_within("session/setApprovalMode", params, TIMEOUT_SETTING)
             .await
             .map_err(refused)?;
         if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
@@ -830,7 +913,7 @@ impl Bridge {
                     "model": translate::model_selection(&model),
                 });
                 self.msp
-                    .request("session/setModel", params)
+                    .request_within("session/setModel", params, TIMEOUT_SETTING)
                     .await
                     .map_err(refused)?;
                 if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
@@ -840,7 +923,7 @@ impl Bridge {
             EFFORT_CONFIG => {
                 let params = json!({"commandId": command_id(), "sessionId": session_id, "reasoningEffort": value});
                 self.msp
-                    .request("session/setReasoningEffort", params)
+                    .request_within("session/setReasoningEffort", params, TIMEOUT_SETTING)
                     .await
                     .map_err(refused)?;
                 if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
@@ -878,12 +961,22 @@ impl Bridge {
         while let Some(event) = events.recv().await {
             match event {
                 Event::Notification { method, params } => self.notice(&cx, &method, &params),
-                Event::Request { method, params } if method == "approval/request" => {
+                Event::Request { id, method, params } if method == "approval/request" => {
+                    self.msp.respond(id, Ok(json!({})));
                     self.present(&cx, params);
                 }
-                Event::Request { method, .. } => {
-                    eprintln!(
-                        "muse-acp: muse serve asked {method}, which an ACP client cannot answer"
+                Event::Request { id, method, params } if method == "userInput/request" => {
+                    self.msp.respond(id, Ok(json!({})));
+                    self.cancel_user_input(params);
+                }
+                Event::Request { id, method, .. } => {
+                    self.msp.respond(id, Err(RpcError::method_not_found()));
+                    self.warn_once(
+                        &format!("request:{method}"),
+                        format!(
+                            "refused unsupported request {method} from muse serve {}",
+                            self.host_version()
+                        ),
                     );
                 }
             }
@@ -919,13 +1012,41 @@ impl Bridge {
             match method {
                 "item/started" | "item/updated" | "item/completed" => {
                     if let Some(item) = params.get("item") {
-                        updates = session.transcript.item(item);
+                        let item_id = item.get("itemId").and_then(Value::as_str);
+                        let item_turn = item
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .or_else(|| params.get("turnId").and_then(Value::as_str))
+                            .or_else(|| {
+                                item_id
+                                    .and_then(|id| session.item_turns.get(id).map(String::as_str))
+                            })
+                            .or(session.running.as_deref())
+                            .map(str::to_string);
+                        if let (Some(id), Some(turn)) = (item_id, item_turn.as_ref()) {
+                            session.item_turns.insert(id.to_string(), turn.clone());
+                        }
+                        let abandoned = item_turn
+                            .as_deref()
+                            .is_some_and(|turn| session.abandoned.contains(turn));
+                        if !abandoned {
+                            updates = session.transcript.item(item);
+                        }
                     }
                 }
                 "item/delta" => {
                     let field = text("field").unwrap_or_else(|| "text".to_string());
                     if let (Some(item), Some(delta)) = (text("itemId"), text("delta")) {
-                        updates = session.transcript.delta(&item, &field, &delta);
+                        let item_turn = params
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .or_else(|| session.item_turns.get(&item).map(String::as_str))
+                            .or(session.running.as_deref());
+                        let abandoned =
+                            item_turn.is_some_and(|turn| session.abandoned.contains(turn));
+                        if !abandoned {
+                            updates = session.transcript.delta(&item, &field, &delta);
+                        }
                     }
                 }
                 "turn/started" => session.running = text("turnId"),
@@ -1024,6 +1145,41 @@ impl Bridge {
         }
     }
 
+    /// Declines a `userInput/request` cleanly so Muse does not stall waiting
+    /// for a dialog ACP cannot show.
+    fn cancel_user_input(self: &Arc<Self>, params: Value) {
+        let Some(session_id) = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let Some(user_input_id) = params
+            .get("userInputId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            let cancel = json!({
+                "commandId": command_id(),
+                "sessionId": session_id,
+                "userInputId": user_input_id,
+                "reason": "This client cannot show Muse's questions.",
+            });
+            if let Err(error) = bridge
+                .msp
+                .request_within("userInput/cancel", cancel, TIMEOUT_CONTROL)
+                .await
+            {
+                eprintln!("muse-acp: userInput/cancel failed: {error}");
+            }
+        });
+    }
+
     /// Puts one approval stage to the client and decides it with the answer.
     fn present(self: &Arc<Self>, cx: &ConnectionTo<Client>, params: Value) {
         let field = |name: &str| {
@@ -1074,7 +1230,11 @@ impl Bridge {
             });
             // Muse may have settled it already (its own timeout, another
             // client); that refusal is the outcome, not an error.
-            if let Err(error) = bridge.msp.request("approval/decide", decision).await {
+            if let Err(error) = bridge
+                .msp
+                .request_within("approval/decide", decision, TIMEOUT_CONTROL)
+                .await
+            {
                 eprintln!("muse-acp: approval/decide: {error}");
             }
         });

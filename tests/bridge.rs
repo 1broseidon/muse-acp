@@ -8,11 +8,11 @@
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AuthMethod, CancelNotification, ContentBlock, ErrorCode, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, StopReason, ToolCallStatus,
+    AuthMethod, CancelNotification, ContentBlock, ErrorCode, ImageContent, InitializeRequest,
+    InitializeResponse, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, ToolCallStatus,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{ByteStreams, Client, UntypedMessage};
@@ -29,6 +29,7 @@ struct Seen {
     updates: Arc<Mutex<Vec<SessionUpdate>>>,
     permissions: Arc<Mutex<Vec<RequestPermissionRequest>>>,
     host: Arc<Mutex<Vec<(String, Value)>>>,
+    host_replies: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Seen {
@@ -79,6 +80,8 @@ struct FakeConfig {
     compatibility_epoch: u64,
     experimental_api: bool,
     omit_session_id: bool,
+    silent_session_start: bool,
+    ignore_interrupt: bool,
 }
 
 impl Default for FakeConfig {
@@ -89,6 +92,8 @@ impl Default for FakeConfig {
             compatibility_epoch: 0,
             experimental_api: true,
             omit_session_id: false,
+            silent_session_start: false,
+            ignore_interrupt: false,
         }
     }
 }
@@ -115,7 +120,12 @@ where
     let (client_io, agent_io) = tokio::io::duplex(1 << 16);
     let (bridge_io, host_io) = tokio::io::duplex(1 << 16);
 
-    tokio::spawn(fake_muse(host_io, seen.host.clone(), config));
+    tokio::spawn(fake_muse(
+        host_io,
+        seen.host.clone(),
+        seen.host_replies.clone(),
+        config,
+    ));
     let (bridge_read, bridge_write) = tokio::io::split(bridge_io);
     let (msp, events) = Msp::connect(bridge_read, bridge_write);
     let (agent_read, agent_write) = tokio::io::split(agent_io);
@@ -168,7 +178,7 @@ where
             ByteStreams::new(client_write.compat_write(), client_read.compat()),
             async move |cx| body(cx, body_seen).await,
         );
-    tokio::time::timeout(Duration::from_secs(10), run)
+    tokio::time::timeout(Duration::from_secs(120), run)
         .await
         .expect("the conversation finished in time")
         .expect("the conversation succeeded");
@@ -588,8 +598,209 @@ async fn a_session_without_an_id_names_muse_and_its_version() {
     .await;
 }
 
+#[tokio::test]
+async fn a_non_utf8_byte_costs_one_character_not_the_session() {
+    let seen = with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let answer = cx
+            .send_request(PromptRequest::new(
+                session,
+                vec![ContentBlock::from("non-utf8")],
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(answer.stop_reason, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        seen.texts(),
+        vec![("agent".to_string(), "ok \u{FFFD} end".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn a_user_input_request_is_cancelled_not_left_waiting() {
+    let seen = with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let answer = cx
+            .send_request(PromptRequest::new(
+                session,
+                vec![ContentBlock::from("user-input")],
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(answer.stop_reason, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+    let cancels = seen.asked("userInput/cancel");
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0]["userInputId"], "ui-1");
+    assert_eq!(
+        cancels[0]["reason"],
+        "This client cannot show Muse's questions."
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_host_request_gets_method_not_found() {
+    let seen = with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let answer = cx
+            .send_request(PromptRequest::new(
+                session,
+                vec![ContentBlock::from("unknown-request")],
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(answer.stop_reason, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+    let reply = seen
+        .host_replies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == 901)
+        .cloned()
+        .expect("bridge replied to unknown host request");
+    assert_eq!(reply["error"]["code"], -32601);
+    assert_eq!(reply["error"]["data"]["kind"], "methodNotFound");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_host_times_out_session_new() {
+    let config = FakeConfig {
+        silent_session_start: true,
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        initialize(&cx).await;
+        let err = cx
+            .send_request(NewSessionRequest::new("/tmp"))
+            .block_task()
+            .await
+            .expect_err("silent session/start must time out");
+        assert!(
+            err.message.contains("session/start") && err.message.contains("60s"),
+            "unexpected timeout error: {}",
+            err.message
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_ends_the_prompt_even_if_muse_never_confirms() {
+    let config = FakeConfig {
+        ignore_interrupt: true,
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, seen| {
+        let session = open(&cx).await;
+        let waiting = cx.send_request(PromptRequest::new(
+            session.clone(),
+            vec![ContentBlock::from("wait")],
+        ));
+        seen.until_said("working").await;
+        cx.send_notification(CancelNotification::new(session))?;
+        let answer = waiting.block_task().await?;
+        assert_eq!(answer.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancel_before_turn_started_names_the_queued_turn() {
+    let seen = with_agent(async |cx, seen| {
+        let session = open(&cx).await;
+        let waiting = cx.send_request(PromptRequest::new(
+            session.clone(),
+            vec![ContentBlock::from("early-cancel")],
+        ));
+        for _ in 0..200 {
+            if !seen.asked("turn/start").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cx.send_notification(CancelNotification::new(session))?;
+        let answer = waiting.block_task().await?;
+        assert_eq!(answer.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+    let started_cmd = seen.asked("turn/start")[0]["commandId"].clone();
+    let interrupts = seen.asked("turn/interrupt");
+    assert_eq!(interrupts.len(), 1);
+    assert_eq!(interrupts[0]["turnId"], started_cmd);
+}
+
+#[tokio::test]
+async fn steering_right_after_the_prompt_reaches_the_turn() {
+    let seen = with_agent(async |cx, seen| {
+        let session = open(&cx).await;
+        let waiting = cx.send_request(PromptRequest::new(
+            session.clone(),
+            vec![ContentBlock::from("early-steer")],
+        ));
+        for _ in 0..200 {
+            if !seen.asked("turn/start").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let steer = UntypedMessage::new(
+            "_session/steering",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "course correct"}]}),
+        )?;
+        let steered: Value = cx.send_request(steer).block_task().await?;
+        assert_eq!(steered["outcome"], "injected");
+        let answer = waiting.block_task().await?;
+        assert_eq!(answer.stop_reason, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+    let started_cmd = seen.asked("turn/start")[0]["commandId"].clone();
+    assert_eq!(seen.asked("turn/steer")[0]["expectedTurnId"], started_cmd);
+}
+
+#[tokio::test]
+async fn an_oversized_image_is_refused_before_muse_sees_it() {
+    let seen = with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let big = "A".repeat(5 * 1024 * 1024 + 1);
+        let err = cx
+            .send_request(PromptRequest::new(
+                session,
+                vec![ContentBlock::Image(ImageContent::new(big, "image/png"))],
+            ))
+            .block_task()
+            .await
+            .expect_err("oversized image must fail");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        let text = format!("{} {:?}", err.message, err.data);
+        assert!(
+            text.contains("5 MiB"),
+            "expected size limit in error, got: {text}"
+        );
+        Ok(())
+    })
+    .await;
+    assert!(seen.asked("turn/start").is_empty());
+}
+
 /// A Muse host with just enough behaviour for the tests above.
-async fn fake_muse(io: DuplexStream, asked: Arc<Mutex<Vec<(String, Value)>>>, config: FakeConfig) {
+async fn fake_muse(
+    io: DuplexStream,
+    asked: Arc<Mutex<Vec<(String, Value)>>>,
+    replies: Arc<Mutex<Vec<Value>>>,
+    config: FakeConfig,
+) {
     let (read, mut write) = tokio::io::split(io);
     let mut lines = BufReader::new(read).lines();
     let mut running: Option<String> = None;
@@ -597,7 +808,8 @@ async fn fake_muse(io: DuplexStream, asked: Arc<Mutex<Vec<(String, Value)>>>, co
     while let Ok(Some(line)) = lines.next_line().await {
         let message: Value = serde_json::from_str(&line).unwrap();
         let Some(method) = message["method"].as_str() else {
-            continue; // a receipt for one of our requests
+            replies.lock().unwrap().push(message);
+            continue;
         };
         let params = message["params"].clone();
         asked
@@ -634,6 +846,9 @@ async fn fake_muse(io: DuplexStream, asked: Arc<Mutex<Vec<(String, Value)>>>, co
                 .await
             }
             "session/start" => {
+                if config.silent_session_start {
+                    continue;
+                }
                 let mut sess = session_object("s-1");
                 if config.omit_session_id {
                     sess.as_object_mut().unwrap().remove("sessionId");
@@ -670,15 +885,20 @@ async fn fake_muse(io: DuplexStream, asked: Arc<Mutex<Vec<(String, Value)>>>, co
             }
             "turn/start" => {
                 let turn = params["commandId"].as_str().unwrap().to_string();
+                let prompt_text = params["input"][0]["text"].as_str().unwrap_or_default();
                 let accepted = json!({"commandId": turn, "status": "accepted", "turnId": turn, "startedNewTurn": true, "disposition": "started"});
                 answer(&mut write, &id, accepted).await;
+                if prompt_text == "early-cancel" || prompt_text == "early-steer" {
+                    running = Some(turn);
+                    continue;
+                }
                 notify(
                     &mut write,
                     "turn/started",
                     json!({"sessionId": session, "turnId": turn}),
                 )
                 .await;
-                match params["input"][0]["text"].as_str().unwrap_or_default() {
+                match prompt_text {
                     "hello" => {
                         item(&mut write, &session, "item/started", json!({"itemId": "r-1", "kind": "reasoning", "status": "inProgress", "summary": []})).await;
                         delta(&mut write, &session, "r-1", "summary.0", "Greeting.").await;
@@ -747,6 +967,58 @@ async fn fake_muse(io: DuplexStream, asked: Arc<Mutex<Vec<(String, Value)>>>, co
                         )
                         .await;
                     }
+                    "non-utf8" => {
+                        item(&mut write, &session, "item/started", json!({"itemId": "m-u", "kind": "agentMessage", "status": "inProgress", "text": ""})).await;
+                        let mut raw = format!(
+                            "{{\"jsonrpc\":\"2.0\",\"method\":\"item/delta\",\"params\":{{\"sessionId\":\"{session}\",\"itemId\":\"m-u\",\"field\":\"text\",\"delta\":\"ok "
+                        )
+                        .into_bytes();
+                        raw.push(0xff);
+                        raw.extend_from_slice(b" end\"}}\n");
+                        write.write_all(&raw).await.unwrap();
+                        complete(
+                            &mut write,
+                            &session,
+                            &turn,
+                            json!({"terminal": "completed"}),
+                        )
+                        .await;
+                    }
+                    "user-input" => {
+                        let req = json!({
+                            "jsonrpc": "2.0",
+                            "id": 902,
+                            "method": "userInput/request",
+                            "params": {
+                                "sessionId": session,
+                                "userInputId": "ui-1",
+                                "turnId": turn,
+                                "itemId": "t-ui",
+                                "toolCallId": "tc-ui",
+                                "toolName": "ask_user",
+                                "questions": [],
+                                "viewCursor": ""
+                            }
+                        });
+                        line_out(&mut write, req).await;
+                        running = Some(turn);
+                    }
+                    "unknown-request" => {
+                        let req = json!({
+                            "jsonrpc": "2.0",
+                            "id": 901,
+                            "method": "future/unknownRequest",
+                            "params": {"sessionId": session}
+                        });
+                        line_out(&mut write, req).await;
+                        complete(
+                            &mut write,
+                            &session,
+                            &turn,
+                            json!({"terminal": "completed"}),
+                        )
+                        .await;
+                    }
                     other => panic!("no scenario for {other:?}"),
                 }
             }
@@ -780,12 +1052,32 @@ async fn fake_muse(io: DuplexStream, asked: Arc<Mutex<Vec<(String, Value)>>>, co
                     json!({"commandId": params["commandId"], "status": "accepted"}),
                 )
                 .await;
+                if config.ignore_interrupt {
+                    continue;
+                }
                 if let Some(turn) = running.take() {
                     complete(
                         &mut write,
                         &session,
                         &turn,
                         json!({"terminal": "cancelled"}),
+                    )
+                    .await;
+                }
+            }
+            "userInput/cancel" => {
+                answer(
+                    &mut write,
+                    &id,
+                    json!({"commandId": params["commandId"], "status": "accepted"}),
+                )
+                .await;
+                if let Some(turn) = running.take() {
+                    complete(
+                        &mut write,
+                        &session,
+                        &turn,
+                        json!({"terminal": "completed"}),
                     )
                     .await;
                 }

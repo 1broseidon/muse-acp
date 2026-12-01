@@ -4,8 +4,8 @@
 //! and the process that owns those pipes is its only client. This module is
 //! that client and nothing more: it numbers requests, matches their answers,
 //! and hands everything the host says unprompted to whoever reads the event
-//! channel. It knows no method beyond the two server requests, which it has to
-//! acknowledge itself (see [`Event::Request`]).
+//! channel. Server requests are passed with their id so the bridge decides how
+//! to answer each one via [`Msp::respond`].
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -13,9 +13,15 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
+
+/// Maximum line length accepted from `muse serve` (16 MiB).
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum characters logged when a frame cannot be parsed as JSON.
+const MAX_LOG_CHARS: usize = 200;
 
 /// Something the host said that was not an answer to one of our requests.
 #[derive(Debug)]
@@ -24,11 +30,10 @@ pub enum Event {
         method: String,
         params: Value,
     },
-    /// A server-initiated request (`approval/request`, `userInput/request`).
-    /// Its JSON-RPC response is only a presentation receipt; the decision
-    /// travels later as a command of its own. The receipt has already been
-    /// sent by the time this is read, so a slow reader cannot stall the host.
+    /// A server-initiated request (`approval/request`, `userInput/request`, or
+    /// an unknown method). The bridge answers via [`Msp::respond`].
     Request {
+        id: Value,
         method: String,
         params: Value,
     },
@@ -48,6 +53,14 @@ impl RpcError {
             code: -32603,
             message: "muse serve has exited".to_string(),
             data: None,
+        }
+    }
+
+    pub fn method_not_found() -> Self {
+        Self {
+            code: -32601,
+            message: "method not found".to_string(),
+            data: Some(json!({"kind": "methodNotFound", "retryable": false})),
         }
     }
 
@@ -86,14 +99,7 @@ impl Msp {
         let (events, received) = mpsc::unbounded_channel();
         let pending: Pending = Arc::default();
         tokio::spawn(write_lines(writer, lines));
-        // The reader holds only a weak handle for receipts, so dropping the
-        // connection closes the host's stdin even while the reader still runs.
-        tokio::spawn(read_lines(
-            reader,
-            pending.clone(),
-            outgoing.downgrade(),
-            events,
-        ));
+        tokio::spawn(read_lines(reader, pending.clone(), events));
         let msp = Self {
             outgoing,
             pending,
@@ -114,6 +120,51 @@ impl Msp {
         answered
             .await
             .unwrap_or_else(|_| Err(RpcError::host_gone()))
+    }
+
+    pub async fn request_within(
+        &self,
+        method: &str,
+        params: Value,
+        bound: Duration,
+    ) -> Result<Value, RpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (answer, answered) = oneshot::channel();
+        lock(&self.pending).insert(id, answer);
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        if self.outgoing.send(line.to_string()).is_err() {
+            lock(&self.pending).remove(&id);
+            return Err(RpcError::host_gone());
+        }
+        match tokio::time::timeout(bound, answered).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(RpcError::host_gone()),
+            Err(_) => {
+                lock(&self.pending).remove(&id);
+                Err(RpcError {
+                    code: -32603,
+                    message: format!(
+                        "muse serve did not answer {method} within {}s",
+                        bound.as_secs()
+                    ),
+                    data: Some(json!({"kind": "timeout"})),
+                })
+            }
+        }
+    }
+
+    pub fn respond(&self, id: Value, response: Result<Value, RpcError>) {
+        let frame = match response {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(error) => {
+                let mut err = json!({"code": error.code, "message": error.message});
+                if let Some(data) = error.data {
+                    err["data"] = data;
+                }
+                json!({"jsonrpc": "2.0", "id": id, "error": err})
+            }
+        };
+        let _ = self.outgoing.send(frame.to_string());
     }
 
     pub fn notify(&self, method: &str, params: Option<Value>) {
@@ -174,16 +225,77 @@ async fn write_lines(
     // to shut down.
 }
 
+enum LineOutcome {
+    Line(Vec<u8>),
+    Oversized(usize),
+    Eof,
+}
+
+/// Reads one `\n`-terminated byte line without buffering more than `max_bytes`.
+async fn read_bounded_line(
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
+    max_bytes: usize,
+) -> std::io::Result<LineOutcome> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(if total == 0 {
+                LineOutcome::Eof
+            } else if oversized {
+                LineOutcome::Oversized(total)
+            } else {
+                LineOutcome::Line(buf)
+            });
+        }
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(chunk.len(), |i| i + 1);
+        total += take;
+        if !oversized {
+            if total > max_bytes {
+                oversized = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(if oversized {
+                LineOutcome::Oversized(total)
+            } else {
+                LineOutcome::Line(buf)
+            });
+        }
+    }
+}
+
 async fn read_lines(
     reader: impl AsyncRead + Unpin,
     pending: Pending,
-    receipts: mpsc::WeakUnboundedSender<String>,
     events: mpsc::UnboundedSender<Event>,
 ) {
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            eprintln!("muse-acp: unreadable line from muse serve: {line}");
+    let mut reader = BufReader::new(reader);
+    while let Ok(outcome) = read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
+        let raw = match outcome {
+            LineOutcome::Eof => break,
+            LineOutcome::Oversized(bytes) => {
+                eprintln!("muse-acp: dropped an oversized frame ({bytes} bytes)");
+                continue;
+            }
+            LineOutcome::Line(bytes) => bytes,
+        };
+        let decoded = String::from_utf8_lossy(&raw);
+        let line = decoded.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            let preview: String = line.chars().take(MAX_LOG_CHARS).collect();
+            eprintln!("muse-acp: unreadable line from muse serve: {preview}");
             continue;
         };
         let method = message
@@ -194,11 +306,7 @@ async fn read_lines(
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         match (method, id) {
             (Some(method), Some(id)) => {
-                let receipt = json!({"jsonrpc": "2.0", "id": id, "result": {}});
-                if let Some(outgoing) = receipts.upgrade() {
-                    let _ = outgoing.send(receipt.to_string());
-                }
-                let _ = events.send(Event::Request { method, params });
+                let _ = events.send(Event::Request { id, method, params });
             }
             (Some(method), None) => {
                 let _ = events.send(Event::Notification { method, params });
