@@ -90,13 +90,15 @@ struct FakeConfig {
     null_model_id: bool,
     disable_sandbox: bool,
     account: Option<Arc<Mutex<Value>>>,
-    empty_models: bool,
+    empty_models: Arc<std::sync::atomic::AtomicBool>,
     listed_sessions: Option<Value>,
     ephemeral: bool,
     set_profile_error: Option<(i64, String, String)>,
     slow_resume: bool,
     slow_turn_start: bool,
     hang_set_approval_mode: bool,
+    reissue_approval_on_resume: bool,
+    snapshot_history: bool,
 }
 
 impl Default for FakeConfig {
@@ -112,13 +114,15 @@ impl Default for FakeConfig {
             null_model_id: false,
             disable_sandbox: false,
             account: None,
-            empty_models: false,
+            empty_models: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             listed_sessions: None,
             ephemeral: false,
             set_profile_error: None,
             slow_resume: false,
             slow_turn_start: false,
             hang_set_approval_mode: false,
+            reissue_approval_on_resume: false,
+            snapshot_history: false,
         }
     }
 }
@@ -519,7 +523,7 @@ async fn load_replays_the_stored_conversation_before_answering() {
             ("agent".to_string(), "earlier answer".to_string()),
         ]
     );
-    assert_eq!(seen.asked("session/resume")[0]["history"], "inline");
+    assert_eq!(seen.asked("session/resume")[0]["history"], "auto");
 }
 
 #[tokio::test]
@@ -1117,9 +1121,10 @@ async fn signed_in_without_a_plan_is_not_a_sign_in_loop() {
         "credentialRequired": true,
         "label": "alice@meta"
     })));
+    let empty = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let config = FakeConfig {
         account: Some(signed_in.clone()),
-        empty_models: true,
+        empty_models: empty,
         ..FakeConfig::default()
     };
     with_agent_config(config, async |cx, _| {
@@ -1140,6 +1145,34 @@ async fn signed_in_without_a_plan_is_not_a_sign_in_loop() {
     })
     .await;
 
+    // On a turn auth failure, report "no active Muse plan" only when model/list
+    // also confirms zero models for the signed-in account.
+    let toggle_empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let config = FakeConfig {
+        account: Some(signed_in.clone()),
+        empty_models: toggle_empty.clone(),
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        let session = open(&cx).await;
+        toggle_empty.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = cx
+            .send_request(prompt(&session, "login"))
+            .block_task()
+            .await
+            .expect_err("auth error with empty model/list must report no plan");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(
+            err.message.contains("no active Muse plan"),
+            "got: {}",
+            err.message
+        );
+        Ok(())
+    })
+    .await;
+
+    // C4: An expired or revoked login still has accountLogin + non-empty models,
+    // so it must return AuthRequired so the client offers sign-in.
     let config = FakeConfig {
         account: Some(signed_in),
         ..FakeConfig::default()
@@ -1150,13 +1183,8 @@ async fn signed_in_without_a_plan_is_not_a_sign_in_loop() {
             .send_request(prompt(&session, "login"))
             .block_task()
             .await
-            .expect_err("auth error while signed in must not loop login");
-        assert_eq!(err.code, ErrorCode::InternalError);
-        assert!(
-            err.message.contains("no active Muse plan"),
-            "got: {}",
-            err.message
-        );
+            .expect_err("expired login with models must ask to sign in");
+        assert_eq!(err.code, ErrorCode::AuthRequired);
         Ok(())
     })
     .await;
@@ -1816,6 +1844,204 @@ async fn timed_out_turn_start_admitted_late_is_interrupted_and_suppressed() {
     );
 }
 
+#[tokio::test]
+async fn approval_reissued_right_after_session_resume_is_presented_and_decided() {
+    // C1: approvals sent right after session/resume (while adopt awaits model/list)
+    // must reach the client and be decided rather than silently dropped.
+    let config = FakeConfig {
+        reissue_approval_on_resume: true,
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, seen| {
+        initialize(&cx).await;
+        cx.send_request(ResumeSessionRequest::new(
+            STORED_SESSION_ID,
+            std::env::temp_dir(),
+        ))
+        .block_task()
+        .await?;
+        for _ in 0..100 {
+            if !seen.asked("approval/decide").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await;
+    assert_eq!(seen.permissions.lock().unwrap().len(), 1);
+    let decisions = seen.asked("approval/decide");
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["approvalId"], "ap-resume");
+    assert_eq!(decisions[0]["choiceId"], "allow-once");
+}
+
+#[tokio::test]
+async fn workspace_roots_survive_rejected_and_failed_first_prompts() {
+    // C2: roots_pending must stay set until turn/start actually succeeds.
+    let seen = with_agent(async |cx, _| {
+        initialize(&cx).await;
+        cx.send_request(ResumeSessionRequest::new(
+            STORED_SESSION_ID,
+            std::env::temp_dir(),
+        ))
+        .block_task()
+        .await?;
+
+        // 1. Prompt rejected locally by image validation.
+        let big = "A".repeat(5 * 1024 * 1024 + 1);
+        let _ = cx
+            .send_request(PromptRequest::new(
+                STORED_SESSION_ID,
+                vec![ContentBlock::Image(ImageContent::new(big, "image/png"))],
+            ))
+            .block_task()
+            .await
+            .expect_err("oversized image must fail");
+
+        // 2. Prompt whose turn/start fails on Muse.
+        let _ = cx
+            .send_request(prompt(STORED_SESSION_ID, "fail-start"))
+            .block_task()
+            .await
+            .expect_err("fail-start must fail");
+
+        // 3. Succeeding prompt must still carry workspaceRoots.
+        let answer = cx
+            .send_request(prompt(STORED_SESSION_ID, "hello"))
+            .block_task()
+            .await?;
+        assert_eq!(answer.stop_reason, StopReason::EndTurn);
+
+        // 4. Subsequent prompt after success no longer re-sends workspaceRoots.
+        let answer = cx
+            .send_request(prompt(STORED_SESSION_ID, "hello"))
+            .block_task()
+            .await?;
+        assert_eq!(answer.stop_reason, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+    let starts = seen.asked("turn/start");
+    assert_eq!(starts.len(), 3);
+    assert!(starts[0].get("workspaceRoots").is_some());
+    assert!(
+        starts[1].get("workspaceRoots").is_some(),
+        "succeeding turn/start after failed first prompt must still carry workspaceRoots"
+    );
+    assert!(
+        starts[2].get("workspaceRoots").is_none(),
+        "turn/start after a successful turn should no longer re-send workspaceRoots"
+    );
+}
+
+#[tokio::test]
+async fn load_replays_snapshot_history_under_auto_mode() {
+    // C3: history: "auto" may return a ViewSnapshot with items under /history/snapshot/state/items.
+    let config = FakeConfig {
+        snapshot_history: true,
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, _| {
+        initialize(&cx).await;
+        cx.send_request(LoadSessionRequest::new(
+            STORED_SESSION_ID,
+            std::env::temp_dir(),
+        ))
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert_eq!(seen.asked("session/resume")[0]["history"], "auto");
+    assert_eq!(
+        seen.texts(),
+        vec![
+            ("user".to_string(), "earlier question".to_string()),
+            ("agent".to_string(), "earlier answer".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn set_mode_and_set_config_reject_unknown_session_before_muse() {
+    // C5: client session_id must be validated locally before calling Muse.
+    let seen = with_agent(async |cx, _| {
+        initialize(&cx).await;
+        let err = cx
+            .send_request(SetSessionModeRequest::new(MISSING_SESSION_ID, "allowAll"))
+            .block_task()
+            .await
+            .expect_err("unknown session on set_mode must fail");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+
+        let err = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                MISSING_SESSION_ID,
+                "reasoning_effort",
+                "high",
+            ))
+            .block_task()
+            .await
+            .expect_err("unknown session on effort must fail");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+
+        let err = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                MISSING_SESSION_ID,
+                "model",
+                "wonder",
+            ))
+            .block_task()
+            .await
+            .expect_err("unknown session on model must fail");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        Ok(())
+    })
+    .await;
+    assert!(seen.asked("session/setApprovalMode").is_empty());
+    assert!(seen.asked("session/setReasoningEffort").is_empty());
+    assert!(seen.asked("session/setModel").is_empty());
+}
+
+#[tokio::test]
+async fn load_or_resume_while_prompt_is_running_is_refused_without_killing_prompt() {
+    // C8: a second session/load or session/resume while a prompt is in flight
+    // must be refused cleanly, leaving the running prompt intact.
+    with_agent(async |cx, seen| {
+        let session = open(&cx).await;
+        let waiting = cx.send_request(prompt(&session, "wait"));
+        seen.until_said("working").await;
+
+        let load_err = cx
+            .send_request(LoadSessionRequest::new(
+                session.clone(),
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await
+            .expect_err("session/load while prompt is running must be refused");
+        assert_eq!(load_err.code, ErrorCode::InvalidParams);
+
+        let resume_err = cx
+            .send_request(ResumeSessionRequest::new(
+                session.clone(),
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await
+            .expect_err("session/resume while prompt is running must be refused");
+        assert_eq!(resume_err.code, ErrorCode::InvalidParams);
+
+        // The original prompt must still finish cleanly instead of "muse serve has exited".
+        cx.send_notification(CancelNotification::new(session))?;
+        let answer = waiting.block_task().await?;
+        assert_eq!(answer.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -1936,13 +2162,38 @@ async fn fake_muse(
                     .await;
                     continue;
                 }
-                let history = json!({"mode": "inline", "snapshot": null, "items": [
+                let items = json!([
                     {"itemId": "u-1", "kind": "userMessage", "status": "completed", "text": "earlier question"},
                     {"itemId": "m-1", "kind": "agentMessage", "status": "completed", "text": "earlier answer"},
                     {"itemId": "r-1", "kind": "reminderChild", "status": "completed"}
-                ]});
+                ]);
+                let history = if config.snapshot_history {
+                    json!({
+                        "mode": "snapshot",
+                        "items": null,
+                        "snapshot": {
+                            "schemaVersion": 1,
+                            "viewCursor": "1",
+                            "state": { "items": items }
+                        }
+                    })
+                } else {
+                    json!({"mode": "inline", "snapshot": null, "items": items})
+                };
                 let result = json!({"session": session_object(&session), "history": history, "pendingRequests": [], "viewCursor": ""});
-                answer(&mut write, &id, result).await
+                answer(&mut write, &id, result).await;
+                if config.reissue_approval_on_resume {
+                    let approval = json!({"jsonrpc": "2.0", "id": 905, "method": "approval/request", "params": {
+                        "sessionId": session, "approvalId": "ap-resume", "itemId": "t-r", "toolName": "shell", "turnId": "t-resumed",
+                        "subject": {"kind": "shell", "command": "echo resumed"},
+                        "currentRequirementId": {"approvalId": "ap-resume", "sourceIndex": 0},
+                        "availableChoices": [
+                            {"choiceId": "allow-once", "label": "Allow once", "decision": "approved", "scope": "once"},
+                            {"choiceId": "deny", "label": "Deny", "decision": "denied", "scope": "once"}
+                        ]
+                    }});
+                    line_out(&mut write, approval).await;
+                }
             }
             "session/list" => {
                 let body = config
@@ -1965,7 +2216,13 @@ async fn fake_muse(
                 }
             }
             "model/list" => {
-                if config.empty_models {
+                if config.reissue_approval_on_resume {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                if config
+                    .empty_models
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     answer(&mut write, &id, json!({"providerId": "meta", "profileId": null, "source": "providerCatalog", "models": []})).await;
                     continue;
                 }
@@ -1990,6 +2247,15 @@ async fn fake_muse(
             "turn/start" => {
                 let cmd = params["commandId"].as_str().unwrap().to_string();
                 let prompt_text = params["input"][0]["text"].as_str().unwrap_or_default();
+                if prompt_text == "fail-start" {
+                    let error = json!({"code": -32603, "message": "temporary start failure", "data": {"kind": "internal"}});
+                    line_out(
+                        &mut write,
+                        json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                    )
+                    .await;
+                    continue;
+                }
                 if prompt_text == "late-admit" {
                     // Never answer turn/start so it times out; emit late turn/started once interrupted.
                     late_admit_cmd = Some((session.clone(), cmd));
@@ -2258,7 +2524,9 @@ async fn fake_muse(
                     json!({"commandId": params["commandId"], "status": "accepted"}),
                 )
                 .await;
-                let turn = running.take().unwrap();
+                let Some(turn) = running.take() else {
+                    continue;
+                };
                 let status = if params["choiceId"] == "allow-once" {
                     "completed"
                 } else {

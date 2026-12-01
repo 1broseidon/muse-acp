@@ -57,6 +57,21 @@ struct Sent {
 }
 
 impl Transcript {
+    /// Drops tracked streaming state for one item after its turn completes.
+    pub fn forget(&mut self, item_id: &str) {
+        self.items.remove(item_id);
+    }
+
+    /// Drops all tracked item state when a session is unloaded.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_items(&self) -> usize {
+        self.items.len()
+    }
+
     /// An item at some revision (`item/started`, `item/updated` or
     /// `item/completed`, which all carry the full object).
     pub fn item(&mut self, item: &Value) -> Vec<SessionUpdate> {
@@ -808,14 +823,24 @@ pub fn add_usage(total: Option<Usage>, params: &Value) -> Option<Usage> {
     let usage = params.get("usage")?;
     let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
     let prior = total.unwrap_or_else(|| Usage::new(0, 0, 0));
-    let input = prior.input_tokens + count("inputTokens");
-    let output = prior.output_tokens + count("outputTokens");
+    let input = prior.input_tokens.saturating_add(count("inputTokens"));
+    let output = prior.output_tokens.saturating_add(count("outputTokens"));
     let cached = count("cacheReadTokens").max(count("cachedTokens"));
     Some(
-        Usage::new(input + output, input, output)
-            .cached_read_tokens(prior.cached_read_tokens.unwrap_or(0) + cached)
-            .cached_write_tokens(prior.cached_write_tokens.unwrap_or(0) + count("cacheWriteTokens"))
-            .thought_tokens(prior.thought_tokens.unwrap_or(0) + count("reasoningTokens")),
+        Usage::new(input.saturating_add(output), input, output)
+            .cached_read_tokens(prior.cached_read_tokens.unwrap_or(0).saturating_add(cached))
+            .cached_write_tokens(
+                prior
+                    .cached_write_tokens
+                    .unwrap_or(0)
+                    .saturating_add(count("cacheWriteTokens")),
+            )
+            .thought_tokens(
+                prior
+                    .thought_tokens
+                    .unwrap_or(0)
+                    .saturating_add(count("reasoningTokens")),
+            ),
     )
 }
 
@@ -1413,5 +1438,32 @@ mod tests {
             ]
         });
         assert_eq!(refusal(&fallback).as_deref(), Some("deny-session"));
+    }
+
+    #[test]
+    fn add_usage_saturates_instead_of_overflowing() {
+        let initial = Usage::new(u64::MAX, u64::MAX, u64::MAX)
+            .cached_read_tokens(u64::MAX)
+            .cached_write_tokens(u64::MAX)
+            .thought_tokens(u64::MAX);
+        let merged = add_usage(
+            Some(initial),
+            &json!({
+                "usage": {
+                    "inputTokens": 10,
+                    "outputTokens": 20,
+                    "cacheReadTokens": 30,
+                    "cacheWriteTokens": 40,
+                    "reasoningTokens": 50
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(merged.total_tokens, u64::MAX);
+        assert_eq!(merged.input_tokens, u64::MAX);
+        assert_eq!(merged.output_tokens, u64::MAX);
+        assert_eq!(merged.cached_read_tokens, Some(u64::MAX));
+        assert_eq!(merged.cached_write_tokens, Some(u64::MAX));
+        assert_eq!(merged.thought_tokens, Some(u64::MAX));
     }
 }

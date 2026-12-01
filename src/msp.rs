@@ -9,6 +9,7 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -286,16 +287,23 @@ pub(crate) fn format_stderr_line(raw: &[u8]) -> Option<String> {
 }
 
 async fn forward_stderr(stderr: impl AsyncRead + Unpin) {
+    forward_stderr_to(stderr, std::io::stderr()).await;
+}
+
+async fn forward_stderr_to(stderr: impl AsyncRead + Unpin, mut out: impl Write) {
     let mut reader = BufReader::new(stderr);
     while let Ok(outcome) = read_bounded_line(&mut reader, MAX_STDERR_BYTES).await {
         match outcome {
             LineOutcome::Eof => break,
-            LineOutcome::Oversized(bytes) => {
-                eprintln!("muse serve: <dropped oversized stderr line ({bytes} bytes)>");
+            LineOutcome::Oversized { bytes, .. } => {
+                let _ = writeln!(
+                    out,
+                    "muse serve: <dropped oversized stderr line ({bytes} bytes)>"
+                );
             }
             LineOutcome::Line(raw) => {
                 if let Some(line) = format_stderr_line(&raw) {
-                    eprintln!("{line}");
+                    let _ = writeln!(out, "{line}");
                 }
             }
         }
@@ -326,9 +334,13 @@ async fn write_lines(
     // to shut down.
 }
 
+/// Bytes kept from the start of an oversized frame to recover its JSON-RPC `id`.
+const OVERSIZED_HEAD_BYTES: usize = 512;
+
+#[derive(Debug, PartialEq, Eq)]
 enum LineOutcome {
     Line(Vec<u8>),
-    Oversized(usize),
+    Oversized { bytes: usize, head: Vec<u8> },
     Eof,
 }
 
@@ -346,7 +358,10 @@ async fn read_bounded_line(
             return Ok(if total == 0 {
                 LineOutcome::Eof
             } else if oversized {
-                LineOutcome::Oversized(total)
+                LineOutcome::Oversized {
+                    bytes: total,
+                    head: buf,
+                }
             } else {
                 LineOutcome::Line(buf)
             });
@@ -357,7 +372,12 @@ async fn read_bounded_line(
         if !oversized {
             if total > max_bytes {
                 oversized = true;
-                buf.clear();
+                let keep = OVERSIZED_HEAD_BYTES.min(max_bytes);
+                if buf.len() < keep {
+                    let need = (keep - buf.len()).min(take);
+                    buf.extend_from_slice(&chunk[..need]);
+                }
+                buf.truncate(keep);
                 buf.shrink_to_fit();
             } else {
                 buf.extend_from_slice(&chunk[..take]);
@@ -366,12 +386,48 @@ async fn read_bounded_line(
         reader.consume(take);
         if newline.is_some() {
             return Ok(if oversized {
-                LineOutcome::Oversized(total)
+                LineOutcome::Oversized {
+                    bytes: total,
+                    head: buf,
+                }
             } else {
                 LineOutcome::Line(buf)
             });
         }
     }
+}
+
+/// Pulls a numeric JSON-RPC response `id` from the prefix of an oversized frame.
+fn extract_response_id(head: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(head);
+    if text.contains("\"method\"") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"\"id\"" {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    return std::str::from_utf8(&bytes[start..j]).ok()?.parse().ok();
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 async fn read_lines(
@@ -383,8 +439,23 @@ async fn read_lines(
     while let Ok(outcome) = read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
         let raw = match outcome {
             LineOutcome::Eof => break,
-            LineOutcome::Oversized(bytes) => {
-                eprintln!("muse-acp: dropped an oversized frame ({bytes} bytes)");
+            LineOutcome::Oversized { bytes, head } => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "muse-acp: dropped an oversized frame ({bytes} bytes)"
+                );
+                if let Some(id) = extract_response_id(&head)
+                    && let Some(answer) = lock(&pending).remove(&id)
+                {
+                    let _ = answer.send(Err(RpcError {
+                        code: -32603,
+                        message: format!(
+                            "muse serve reply was too large ({bytes} bytes, limit {} MiB)",
+                            MAX_FRAME_BYTES / (1024 * 1024)
+                        ),
+                        data: Some(json!({"kind": "responseTooLarge"})),
+                    }));
+                }
                 continue;
             }
             LineOutcome::Line(bytes) => bytes,
@@ -485,5 +556,66 @@ mod tests {
             formatted.len(),
             "muse serve: ".len() + MAX_STDERR_LINE_CHARS
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_reply_fails_matching_pending_request_immediately() {
+        let (client_io, host_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (host_read, mut host_write) = tokio::io::split(host_io);
+        let (msp, _events) = Msp::connect(client_read, client_write);
+
+        let host = tokio::spawn(async move {
+            let mut reader = BufReader::new(host_read);
+            let mut req_line = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut req_line)
+                .await
+                .unwrap();
+            let req: Value = serde_json::from_str(&req_line).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let header = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"blob":""#);
+            host_write.write_all(header.as_bytes()).await.unwrap();
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut written = header.len();
+            while written <= MAX_FRAME_BYTES {
+                host_write.write_all(&chunk).await.unwrap();
+                written += chunk.len();
+            }
+            host_write.write_all(b"\"}\n").await.unwrap();
+            host_write.flush().await.unwrap();
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            msp.request_within("session/resume", json!({}), Duration::from_secs(60)),
+        )
+        .await
+        .expect("oversized reply must fail at once, not wait for the 60s timeout")
+        .expect_err("oversized reply must return an error");
+        assert_eq!(err.kind(), Some("responseTooLarge"));
+        assert!(
+            err.message.contains("too large"),
+            "unexpected error: {}",
+            err.message
+        );
+        host.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_stderr_ignores_broken_pipe() {
+        struct BrokenWriter;
+        impl Write for BrokenWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let oversized = format!("normal line\n{}\n", "x".repeat(MAX_STDERR_BYTES + 16));
+        forward_stderr_to(std::io::Cursor::new(oversized.into_bytes()), BrokenWriter).await;
     }
 }

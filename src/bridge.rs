@@ -419,6 +419,40 @@ struct Session {
 }
 
 impl Session {
+    /// Drops per-turn tracking state once `turn/completed` arrives (C6).
+    fn finish_turn(&mut self, turn: &str) -> bool {
+        if self.running.as_deref() == Some(turn) {
+            self.running = None;
+        }
+        let was_abandoned = self.abandoned.remove(turn);
+        let finished_items: Vec<String> = self
+            .item_turns
+            .iter()
+            .filter(|(_, item_turn)| item_turn.as_str() == turn)
+            .map(|(item_id, _)| item_id.clone())
+            .collect();
+        for item_id in finished_items {
+            self.item_turns.remove(&item_id);
+            self.transcript.forget(&item_id);
+        }
+        was_abandoned
+    }
+
+    fn resolve_approval(&mut self, approval: &str) {
+        self.approvals.remove(approval);
+        self.asked.retain(|(id, _)| id != approval);
+    }
+
+    fn clear_on_close(&mut self) {
+        self.running = None;
+        self.transcript.clear();
+        self.item_turns.clear();
+        self.abandoned.clear();
+        self.unprompted.clear();
+        self.approvals.clear();
+        self.asked.clear();
+    }
+
     fn oldest_waiter_turn(&self) -> Option<String> {
         self.waiting
             .iter()
@@ -787,23 +821,49 @@ impl Bridge {
         request: LoadSessionRequest,
         cx: &ConnectionTo<Client>,
     ) -> Result<LoadSessionResponse, Error> {
-        validate_session_id(&request.session_id.0)?;
+        let session_id = request.session_id.0.to_string();
+        validate_session_id(&session_id)?;
         let opening = self.opening(
             request.cwd,
             &request.additional_directories,
             &request.mcp_servers,
         )?;
-        let resumed = self
-            .resume(&request.session_id.0, opening.config.clone(), true, None)
-            .await?;
-        let items = resumed.pointer("/history/items").and_then(Value::as_array);
+        let pre_inserted = self.begin_reopen(&session_id, opening.clone())?;
+        let resumed = match self
+            .resume(&session_id, opening.config.clone(), true, None)
+            .await
+        {
+            Ok(resumed) => resumed,
+            Err(error) => {
+                if pre_inserted {
+                    self.remove_if_idle(&session_id);
+                }
+                return Err(error);
+            }
+        };
+        let items = resumed
+            .pointer("/history/items")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                resumed
+                    .pointer("/history/snapshot/state/items")
+                    .and_then(Value::as_array)
+            });
         for item in items.map(Vec::as_slice).unwrap_or_default() {
             for update in translate::replay(item) {
-                send(cx, &request.session_id.0, update);
+                send(cx, &session_id, update);
             }
         }
         let session = resumed.get("session").unwrap_or(&Value::Null);
-        let adopted = self.adopt(session, "session/resume", opening, true).await?;
+        let adopted = match self.adopt(session, "session/resume", opening, true).await {
+            Ok(adopted) => adopted,
+            Err(error) => {
+                if pre_inserted {
+                    self.remove_if_idle(&session_id);
+                }
+                return Err(error);
+            }
+        };
         let mut resp = LoadSessionResponse::new()
             .modes(adopted.modes)
             .config_options(adopted.options);
@@ -819,17 +879,36 @@ impl Bridge {
         &self,
         request: ResumeSessionRequest,
     ) -> Result<ResumeSessionResponse, Error> {
-        validate_session_id(&request.session_id.0)?;
+        let session_id = request.session_id.0.to_string();
+        validate_session_id(&session_id)?;
         let opening = self.opening(
             request.cwd,
             &request.additional_directories,
             &request.mcp_servers,
         )?;
-        let resumed = self
-            .resume(&request.session_id.0, opening.config.clone(), false, None)
-            .await?;
+        let pre_inserted = self.begin_reopen(&session_id, opening.clone())?;
+        let resumed = match self
+            .resume(&session_id, opening.config.clone(), false, None)
+            .await
+        {
+            Ok(resumed) => resumed,
+            Err(error) => {
+                if pre_inserted {
+                    self.remove_if_idle(&session_id);
+                }
+                return Err(error);
+            }
+        };
         let session = resumed.get("session").unwrap_or(&Value::Null);
-        let adopted = self.adopt(session, "session/resume", opening, true).await?;
+        let adopted = match self.adopt(session, "session/resume", opening, true).await {
+            Ok(adopted) => adopted,
+            Err(error) => {
+                if pre_inserted {
+                    self.remove_if_idle(&session_id);
+                }
+                return Err(error);
+            }
+        };
         let mut resp = ResumeSessionResponse::new()
             .modes(adopted.modes)
             .config_options(adopted.options);
@@ -837,6 +916,40 @@ impl Bridge {
             resp = resp.meta(meta);
         }
         Ok(resp)
+    }
+
+    /// Guards against clobbering an in-flight prompt (C8) and pre-registers an
+    /// unloaded session before `session/resume` so re-issued approvals are never
+    /// dropped (C1). Returns true if a placeholder entry was inserted here.
+    fn begin_reopen(&self, session_id: &str, opening: Opening) -> Result<bool, Error> {
+        let mut sessions = lock(&self.sessions);
+        if let Some(existing) = sessions.get(session_id) {
+            if !existing.waiting.is_empty() {
+                return Err(Error::invalid_params().data(json!(format!(
+                    "session {session_id} already has a prompt running"
+                ))));
+            }
+            return Ok(false);
+        }
+        sessions.insert(
+            session_id.to_string(),
+            Session {
+                opening,
+                roots_pending: true,
+                ..Session::default()
+            },
+        );
+        Ok(true)
+    }
+
+    fn remove_if_idle(&self, session_id: &str) {
+        let mut sessions = lock(&self.sessions);
+        if sessions
+            .get(session_id)
+            .is_some_and(|session| session.waiting.is_empty())
+        {
+            sessions.remove(session_id);
+        }
     }
 
     async fn resume(
@@ -852,7 +965,8 @@ impl Bridge {
             "excludeItems": !with_history,
         });
         if with_history {
-            params["history"] = json!("inline");
+            // `auto` lets Muse step down from inline to snapshot/none before overflowing the frame bound.
+            params["history"] = json!("auto");
         }
         if let Some(config) = config {
             params["config"] = config;
@@ -974,34 +1088,6 @@ impl Bridge {
             .and_then(Value::as_str)
             .ok_or_else(|| self.shape_drift(source_method, "session.sessionId"))?
             .to_string();
-        // The pickers are a convenience; a host that cannot list its models
-        // still runs the conversation on its default.
-        let (catalog, model_list_ok) = match self
-            .msp
-            .request_within("model/list", json!({"sessionId": id}), TIMEOUT_QUERY)
-            .await
-        {
-            Ok(list) => (translate::models(&list), true),
-            Err(error) => {
-                eprintln!("muse-acp: model/list failed: {error}");
-                (Vec::new(), false)
-            }
-        };
-        let provider = session.get("providerId").and_then(Value::as_str);
-        if lock(&self.host).experimental_api
-            && provider != Some("echo")
-            && let Some(account) = self.read_account().await
-        {
-            if account.is_logged_out() {
-                return Err(auth_required_error());
-            }
-            if model_list_ok && catalog.is_empty() {
-                return Err(Error::new(
-                    -32603,
-                    no_plan_message(account.label.as_deref()),
-                ));
-            }
-        }
         let permission_profile = session
             .pointer("/permissionState/profileId")
             .and_then(Value::as_str)
@@ -1028,22 +1114,81 @@ impl Bridge {
             .get("activeTurnId")
             .and_then(Value::as_str)
             .map(str::to_string);
+
+        // Register/update the session BEFORE awaiting model/list and account/read
+        // so approvals Muse re-issues right after session/resume are never dropped (C1),
+        // and preserve any live waiters/approvals if the session already existed (C8).
+        let inserted_here = {
+            let mut sessions = lock(&self.sessions);
+            if let Some(existing) = sessions.get_mut(&id) {
+                existing.opening = opening;
+                existing.roots_pending = roots_pending;
+                existing.mode = mode.clone();
+                existing.permission_profile = permission_profile;
+                existing.approval_axis = approval_axis;
+                existing.model = model.clone();
+                if existing.running.is_none() {
+                    existing.running = running;
+                }
+                false
+            } else {
+                sessions.insert(
+                    id.clone(),
+                    Session {
+                        opening,
+                        roots_pending,
+                        mode: mode.clone(),
+                        permission_profile,
+                        approval_axis,
+                        model: model.clone(),
+                        catalog: Vec::new(),
+                        running,
+                        ..Session::default()
+                    },
+                );
+                true
+            }
+        };
+
+        // The pickers are a convenience; a host that cannot list its models
+        // still runs the conversation on its default.
+        let (catalog, model_list_ok) = match self
+            .msp
+            .request_within("model/list", json!({"sessionId": id}), TIMEOUT_QUERY)
+            .await
+        {
+            Ok(list) => (translate::models(&list), true),
+            Err(error) => {
+                eprintln!("muse-acp: model/list failed: {error}");
+                (Vec::new(), false)
+            }
+        };
+        let provider = session.get("providerId").and_then(Value::as_str);
+        if lock(&self.host).experimental_api
+            && provider != Some("echo")
+            && let Some(account) = self.read_account().await
+        {
+            if account.is_logged_out() {
+                if inserted_here {
+                    self.remove_if_idle(&id);
+                }
+                return Err(auth_required_error());
+            }
+            if model_list_ok && catalog.is_empty() {
+                if inserted_here {
+                    self.remove_if_idle(&id);
+                }
+                return Err(Error::new(
+                    -32603,
+                    no_plan_message(account.label.as_deref()),
+                ));
+            }
+        }
         let modes = translate::modes(&mode);
         let options = translate::config_options(&catalog, model.as_deref(), None);
-        lock(&self.sessions).insert(
-            id.clone(),
-            Session {
-                opening,
-                roots_pending,
-                mode,
-                permission_profile,
-                approval_axis,
-                model,
-                catalog,
-                running,
-                ..Session::default()
-            },
-        );
+        if let Some(stored) = lock(&self.sessions).get_mut(&id) {
+            stored.catalog = catalog;
+        }
         Ok(AdoptedSession {
             id,
             modes,
@@ -1271,6 +1416,15 @@ impl Bridge {
                 if lock(&self.host).experimental_api
                     && let Some(account) = self.read_account().await
                     && account.state != "loggedOut"
+                    && let Ok(list) = self
+                        .msp
+                        .request_within(
+                            "model/list",
+                            json!({"sessionId": session_id}),
+                            TIMEOUT_QUERY,
+                        )
+                        .await
+                    && translate::models(&list).is_empty()
                 {
                     return Err(Error::new(
                         -32603,
@@ -1634,6 +1788,9 @@ impl Bridge {
         request: SetSessionConfigOptionRequest,
     ) -> Result<SetSessionConfigOptionResponse, Error> {
         let session_id = request.session_id.0.to_string();
+        if !lock(&self.sessions).contains_key(&session_id) {
+            return Err(unknown_session(&session_id));
+        }
         let value = request
             .value
             .as_value_id()
@@ -1874,16 +2031,13 @@ impl Bridge {
                 }
                 "turn/completed" => {
                     let turn = text("turnId").unwrap_or_default();
-                    if session.running.as_deref() == Some(turn.as_str()) {
-                        session.running = None;
-                    }
+                    let was_abandoned = session.finish_turn(&turn);
                     if let Some(waiter) = session.waiting.remove(&turn) {
                         session.unprompted.remove(&turn);
                         let _ = waiter
                             .done
                             .send(ended(params, waiter.usage, &self.host_version()));
-                    } else if session.unprompted.remove(&turn) && !session.abandoned.contains(&turn)
-                    {
+                    } else if session.unprompted.remove(&turn) && !was_abandoned {
                         let (used, size) = session.context.unwrap_or((0, 0));
                         let terminal = params
                             .get("terminal")
@@ -2086,19 +2240,19 @@ impl Bridge {
                 }
                 "approval/resolved" => {
                     if let Some(approval) = text("approvalId") {
-                        session.approvals.remove(&approval);
+                        session.resolve_approval(&approval);
                     }
                 }
                 "session/closed" => {
-                    // An idle unload keeps the conversation on disk; the next
-                    // prompt reopens it. Only a running turn has to hear now.
+                    // An idle unload keeps the conversation on disk so the next
+                    // prompt can reopen it; drop all transient turn/item/approval state.
                     for (_, waiter) in session.waiting.drain() {
                         let _ = waiter.done.send(Ended::Failed {
                             kind: "sessionClosed".to_string(),
                             message: "Muse closed the session".to_string(),
                         });
                     }
-                    session.running = None;
+                    session.clear_on_close();
                 }
                 other if IGNORED_NOTIFICATIONS.contains(&other) => {}
                 other => {
@@ -2163,15 +2317,40 @@ impl Bridge {
             .pointer("/currentRequirementId/sourceIndex")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        {
+        let tracked = {
             let mut sessions = lock(&self.sessions);
-            let Some(session) = sessions.get_mut(&session_id) else {
-                return;
-            };
-            if !session.asked.insert((approval.clone(), stage)) {
-                return;
+            if let Some(session) = sessions.get_mut(&session_id) {
+                if !session.asked.insert((approval.clone(), stage)) {
+                    return;
+                }
+                session.approvals.insert(approval.clone(), params.clone());
+                true
+            } else {
+                false
             }
-            session.approvals.insert(approval.clone(), params.clone());
+        };
+        if !tracked {
+            // Fail closed: never leave an acknowledged approval hanging in Muse.
+            if let Some(choice) = translate::refusal(&params) {
+                let bridge = self.clone();
+                tokio::spawn(async move {
+                    let decision = json!({
+                        "commandId": command_id(),
+                        "sessionId": session_id,
+                        "approvalId": approval,
+                        "choiceId": choice,
+                        "requirementId": params.get("currentRequirementId").cloned().unwrap_or(Value::Null),
+                    });
+                    if let Err(error) = bridge
+                        .msp
+                        .request_within("approval/decide", decision, TIMEOUT_CONTROL)
+                        .await
+                    {
+                        eprintln!("muse-acp: approval/decide: {error}");
+                    }
+                });
+            }
+            return;
         }
         let bridge = self.clone();
         let cx = cx.clone();
@@ -2347,4 +2526,63 @@ fn unknown_session(session_id: &str) -> Error {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_completion_approval_resolution_and_close_shrink_session_state() {
+        let mut session = Session {
+            running: Some("t-1".to_string()),
+            ..Session::default()
+        };
+        session.abandoned.insert("t-1".to_string());
+        session
+            .item_turns
+            .insert("m-1".to_string(), "t-1".to_string());
+        session
+            .item_turns
+            .insert("m-2".to_string(), "t-2".to_string());
+        session.transcript.item(&json!({
+            "itemId": "m-1",
+            "kind": "agentMessage",
+            "status": "inProgress",
+            "text": "hello"
+        }));
+        session.transcript.item(&json!({
+            "itemId": "m-2",
+            "kind": "agentMessage",
+            "status": "inProgress",
+            "text": "other"
+        }));
+        assert_eq!(session.transcript.tracked_items(), 2);
+
+        assert!(session.finish_turn("t-1"));
+        assert!(session.running.is_none());
+        assert!(!session.abandoned.contains("t-1"));
+        assert!(!session.item_turns.contains_key("m-1"));
+        assert!(session.item_turns.contains_key("m-2"));
+        assert_eq!(session.transcript.tracked_items(), 1);
+
+        session.approvals.insert("ap-1".to_string(), json!({}));
+        session.asked.insert(("ap-1".to_string(), 0));
+        session.asked.insert(("ap-1".to_string(), 1));
+        session.asked.insert(("ap-2".to_string(), 0));
+        session.resolve_approval("ap-1");
+        assert!(!session.approvals.contains_key("ap-1"));
+        assert!(!session.asked.contains(&("ap-1".to_string(), 0)));
+        assert!(!session.asked.contains(&("ap-1".to_string(), 1)));
+        assert!(session.asked.contains(&("ap-2".to_string(), 0)));
+
+        session.unprompted.insert("wake-1".to_string());
+        session.clear_on_close();
+        assert!(session.item_turns.is_empty());
+        assert_eq!(session.transcript.tracked_items(), 0);
+        assert!(session.asked.is_empty());
+        assert!(session.approvals.is_empty());
+        assert!(session.abandoned.is_empty());
+        assert!(session.unprompted.is_empty());
+    }
 }
