@@ -157,9 +157,29 @@ fn parse_with_login(
     }
 }
 
-/// Runs a whole `muse-acp` process body on the current thread: builds its own
-/// multi-thread tokio runtime, serves ACP on stdin/stdout, and returns the
-/// process exit code.
+#[cfg(test)]
+static TEST_LOG_SINK: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+/// Writes one diagnostic line produced by `muse-acp` itself to stderr without
+/// panicking on a broken pipe. Under `#[cfg(test)]`, active log captures see it.
+pub(crate) fn log_line(line: &str) {
+    #[cfg(test)]
+    if let Some(sink) = TEST_LOG_SINK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        sink.push(line.to_string());
+    }
+    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
+}
+
+/// Runs a whole `muse-acp` process body and returns its exit code.
+///
+/// `Command::Serve` owns the process's stdin and stdout and is meant to run as
+/// its own process (for example as a hidden `--muse-acp` subcommand invoked
+/// before any async runtime starts). If called from inside an existing tokio
+/// runtime, it runs its runtime on a fresh OS thread so it never panics.
 pub fn run(command: Command) -> ExitCode {
     match command {
         Command::Help => {
@@ -172,19 +192,36 @@ pub fn run(command: Command) -> ExitCode {
         }
         Command::Login(options) => run_login(&options.muse),
         Command::Serve(options) => {
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(error) => {
-                    eprintln!("muse-acp: could not start runtime: {error}");
-                    return ExitCode::FAILURE;
+            if tokio::runtime::Handle::try_current().is_ok() {
+                match std::thread::Builder::new()
+                    .name("muse-acp".to_string())
+                    .spawn(move || run_serve_blocking(options))
+                {
+                    Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+                    Err(error) => {
+                        log_line(&format!("muse-acp: could not start thread: {error}"));
+                        ExitCode::FAILURE
+                    }
                 }
-            };
-            runtime.block_on(run_serve(options))
+            } else {
+                run_serve_blocking(options)
+            }
         }
     }
+}
+
+fn run_serve_blocking(options: Options) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            log_line(&format!("muse-acp: could not start runtime: {error}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(run_serve(options))
 }
 
 /// Ensures `muse serve` is killed and reaped even if the task unwinds.
@@ -203,11 +240,11 @@ async fn run_serve(mut options: Options) -> ExitCode {
     let resolved = match msp::resolve_muse(&options.muse) {
         Ok(path) => path,
         Err(message) => {
-            eprintln!("muse-acp: {message}");
+            log_line(&format!("muse-acp: {message}"));
             return ExitCode::FAILURE;
         }
     };
-    eprintln!("muse-acp: using muse at {}", resolved.display());
+    log_line(&format!("muse-acp: using muse at {}", resolved.display()));
     options.muse = resolved;
     let serve_args = options.to_serve_args();
     let bridge_options = bridge::BridgeOptions {
@@ -216,10 +253,10 @@ async fn run_serve(mut options: Options) -> ExitCode {
     let (child, msp, events, stderr_task) = match msp::spawn_with_stderr(&serve_args) {
         Ok(started) => started,
         Err(error) => {
-            eprintln!(
+            log_line(&format!(
                 "muse-acp: could not start `{} serve`: {error}",
                 options.muse.display()
-            );
+            ));
             return ExitCode::FAILURE;
         }
     };
@@ -249,13 +286,13 @@ async fn run_serve(mut options: Options) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.message == bridge::HOST_EXITED => {
             match status {
-                Some(status) => eprintln!("muse-acp: muse serve exited ({status})"),
-                None => eprintln!("muse-acp: muse serve exited"),
+                Some(status) => log_line(&format!("muse-acp: muse serve exited ({status})")),
+                None => log_line("muse-acp: muse serve exited"),
             }
             ExitCode::FAILURE
         }
         Err(error) => {
-            eprintln!("muse-acp: {error:?}");
+            log_line(&format!("muse-acp: {error:?}"));
             ExitCode::FAILURE
         }
     }
@@ -267,7 +304,7 @@ fn run_login(muse: &Path) -> ExitCode {
     let resolved = match msp::resolve_muse(muse) {
         Ok(path) => path,
         Err(message) => {
-            eprintln!("muse-acp: {message}");
+            log_line(&format!("muse-acp: {message}"));
             return ExitCode::FAILURE;
         }
     };
@@ -283,10 +320,10 @@ fn run_login(muse: &Path) -> ExitCode {
             None => ExitCode::FAILURE,
         },
         Err(error) => {
-            eprintln!(
+            log_line(&format!(
                 "muse-acp: could not run `{} login`: {error}",
                 muse.display()
-            );
+            ));
             ExitCode::FAILURE
         }
     }
@@ -465,49 +502,185 @@ mod tests {
         );
     }
 
-    #[test]
-    fn logs_never_carry_mcp_headers_or_env() {
+    #[tokio::test]
+    async fn run_does_not_panic_inside_an_existing_tokio_runtime() {
+        let missing = std::env::temp_dir().join("muse-acp-nonexistent-binary-d1");
+        let code = run(Command::Serve(Options {
+            muse: missing,
+            ..Options::default()
+        }));
+        assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[tokio::test]
+    async fn logs_never_carry_mcp_headers_or_env() {
+        use agent_client_protocol::schema::ProtocolVersion;
         use agent_client_protocol::v1::schema::{
-            EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
+            EnvVariable, HttpHeader, InitializeRequest, McpServer, McpServerHttp, McpServerSse,
+            McpServerStdio, NewSessionRequest,
         };
+        use agent_client_protocol::{ByteStreams, Client};
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+        struct CaptureGuard;
+        impl Drop for CaptureGuard {
+            fn drop(&mut self) {
+                *TEST_LOG_SINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        *TEST_LOG_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+        let _guard = CaptureGuard;
+
         let secret_token = "Bearer super-secret-hotline-token-999";
         let secret_env = "sk-top-secret-env-value-888";
+        let servers = vec![
+            McpServer::Http(
+                McpServerHttp::new("hotline", "http://127.0.0.1:9999/mcp")
+                    .headers(vec![HttpHeader::new("Authorization", secret_token)]),
+            ),
+            McpServer::Stdio(
+                McpServerStdio::new("local-tool", "/usr/bin/env")
+                    .env(vec![EnvVariable::new("SECRET_API_KEY", secret_env)]),
+            ),
+            McpServer::Sse(
+                McpServerSse::new("legacy-sse", "http://127.0.0.1:9999/sse")
+                    .headers(vec![HttpHeader::new("Authorization", secret_token)]),
+            ),
+        ];
 
-        let http = McpServer::Http(
-            McpServerHttp::new("hotline", "http://127.0.0.1:9999/mcp")
-                .headers(vec![HttpHeader::new("Authorization", secret_token)]),
-        );
-        let stdio = McpServer::Stdio(
-            McpServerStdio::new("local-tool", "/usr/bin/env")
-                .env(vec![EnvVariable::new("SECRET_API_KEY", secret_env)]),
-        );
-        let sse = McpServer::Sse(
-            McpServerSse::new("legacy-sse", "http://127.0.0.1:9999/sse")
-                .headers(vec![HttpHeader::new("Authorization", secret_token)]),
-        );
+        // Run two real bridge sessions: one with `sessionMcp` granted (exercises
+        // SSE skip, model/list RpcError with secrets in data, unknown notification,
+        // unsupported server request, and unreadable host line) and one without
+        // `sessionMcp` (exercises the "does not take MCP servers" log path).
+        for grant_mcp in [true, false] {
+            let (client_end, agent_end) = tokio::io::duplex(64 * 1024);
+            let (bridge_end, host_end) = tokio::io::duplex(64 * 1024);
+            let (b_read, b_write) = tokio::io::split(bridge_end);
+            let (msp, events) = msp::Msp::connect(b_read, b_write);
+            let (a_read, a_write) = tokio::io::split(agent_end);
+            let agent_task = tokio::spawn(bridge::serve(
+                ByteStreams::new(a_write.compat_write(), a_read.compat()),
+                msp,
+                events,
+            ));
 
-        assert!(translate::mcp_server(&http).is_some());
-        assert!(translate::mcp_server(&stdio).is_some());
-        let sse_log = translate::format_sse_skip(match &sse {
-            McpServer::Sse(s) => &s.name,
-            _ => unreachable!(),
-        });
-        let rpc_log = format!(
-            "muse-acp: model/list failed: {}",
-            msp::RpcError {
-                code: -32603,
-                message: "method failed".to_string(),
-                data: Some(serde_json::json!({
-                    "kind": "internal",
-                    "headers": {"Authorization": secret_token},
-                    "env": {"SECRET_API_KEY": secret_env}
-                })),
-            }
-        );
-        let stderr_log = msp::format_stderr_line(b"exit reason recorded: stdin_closed\n").unwrap();
-        let auth_log = serde_json::to_string(&bridge::auth_required_error()).unwrap();
+            let tok = secret_token.to_string();
+            let env_val = secret_env.to_string();
+            let host_task = tokio::spawn(async move {
+                let (h_read, mut h_write) = tokio::io::split(host_end);
+                let mut lines = BufReader::new(h_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let Some(method) = msg["method"].as_str() else {
+                        continue;
+                    };
+                    let id = msg["id"].clone();
+                    let reply = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0", "id": id, "result": {
+                                "serverInfo": {"name": "muse", "version": bridge::TESTED_MUSE},
+                                "schema": {
+                                    "version": 1,
+                                    "fingerprint": bridge::TESTED_FINGERPRINT,
+                                    "experimentalFingerprint": bridge::TESTED_EXPERIMENTAL_FINGERPRINT,
+                                    "compatibilityEpoch": 0
+                                },
+                                "grantedCapabilities": if grant_mcp { json!(["sessionMcp"]) } else { json!([]) },
+                                "experimentalApi": true,
+                                "sessionDurability": "durable"
+                            }
+                        }),
+                        "session/start" => {
+                            // Emit an unknown notification, unsupported request, and unreadable line.
+                            for extra in [
+                                json!({"jsonrpc": "2.0", "method": "unknown/event", "params": {"sessionId": "01950000-0000-7000-8000-000000000001"}}).to_string(),
+                                json!({"jsonrpc": "2.0", "id": 77, "method": "host/unsupported", "params": {}}).to_string(),
+                                "not-json-at-all".to_string(),
+                            ] {
+                                let _ = h_write.write_all(extra.as_bytes()).await;
+                                let _ = h_write.write_all(b"\n").await;
+                            }
+                            json!({
+                                "jsonrpc": "2.0", "id": id, "result": {
+                                    "session": {
+                                        "sessionId": "01950000-0000-7000-8000-000000000001",
+                                        "providerId": "echo",
+                                        "approvalMode": {"mode": "onRequest"},
+                                        "activeTurnId": null
+                                    },
+                                    "viewCursor": ""
+                                }
+                            })
+                        }
+                        "model/list" => json!({
+                            "jsonrpc": "2.0", "id": id, "error": {
+                                "code": -32603,
+                                "message": "catalog unavailable",
+                                "data": {
+                                    "kind": "internal",
+                                    "headers": {"Authorization": tok},
+                                    "env": {"SECRET_API_KEY": env_val}
+                                }
+                            }
+                        }),
+                        _ => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                    };
+                    let _ = h_write.write_all(reply.to_string().as_bytes()).await;
+                    let _ = h_write.write_all(b"\n").await;
+                    let _ = h_write.flush().await;
+                }
+            });
 
-        for line in [&sse_log, &rpc_log, &stderr_log, &auth_log] {
+            let (c_read, c_write) = tokio::io::split(client_end);
+            let req_servers = servers.clone();
+            Client
+                .v1()
+                .connect_with(
+                    ByteStreams::new(c_write.compat_write(), c_read.compat()),
+                    async move |cx| {
+                        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .block_task()
+                            .await?;
+                        cx.send_request(
+                            NewSessionRequest::new(std::env::temp_dir()).mcp_servers(req_servers),
+                        )
+                        .block_task()
+                        .await?;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            let _ = agent_task.await;
+            host_task.abort();
+        }
+
+        let captured = TEST_LOG_SINK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            captured.iter().any(|l| l.contains("no SSE transport")),
+            "expected SSE skip log in {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|l| l.contains("model/list failed")),
+            "expected model/list failure log in {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.contains("does not take MCP servers")),
+            "expected MCP unsupported log in {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|l| l.contains("unreadable line")),
+            "expected unreadable line log in {captured:?}"
+        );
+        for line in &captured {
             assert!(!line.contains(secret_token), "token leaked in log: {line}");
             assert!(
                 !line.contains(secret_env),

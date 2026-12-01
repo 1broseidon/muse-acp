@@ -553,7 +553,7 @@ impl Bridge {
 
     fn warn_once(&self, key: &str, message: impl AsRef<str>) {
         if lock(&self.warned).insert(key.to_string()) {
-            eprintln!("muse-acp: {}", message.as_ref());
+            crate::log_line(&format!("muse-acp: {}", message.as_ref()));
         }
     }
 
@@ -594,14 +594,14 @@ impl Bridge {
                 let message = format!(
                     "Muse Code {muse_version} speaks MSP schema {other}; this muse-acp speaks 1. Update muse-acp."
                 );
-                eprintln!("muse-acp: {message}");
+                crate::log_line(&format!("muse-acp: {message}"));
                 return Err(Error::new(-32603, message));
             }
             None => {
                 let message = format!(
                     "Muse Code {muse_version} answered initialize without schema.version; this muse-acp may be too old for it."
                 );
-                eprintln!("muse-acp: {message}");
+                crate::log_line(&format!("muse-acp: {message}"));
                 return Err(Error::new(-32603, message));
             }
         }
@@ -613,7 +613,7 @@ impl Bridge {
             let message = format!(
                 "Muse Code {muse_version} speaks MSP schema 1 (compatibility epoch {epoch}); this muse-acp speaks epoch 0. Update muse-acp."
             );
-            eprintln!("muse-acp: {message}");
+            crate::log_line(&format!("muse-acp: {message}"));
             return Err(Error::new(-32603, message));
         }
         if let (Some(actual), Some(minimum)) =
@@ -623,7 +623,7 @@ impl Bridge {
             let message = format!(
                 "Muse Code {muse_version} is older than {MIN_MUSE}. Run `muse` once to update it."
             );
-            eprintln!("muse-acp: {message}");
+            crate::log_line(&format!("muse-acp: {message}"));
             return Err(Error::new(-32603, message));
         }
 
@@ -1027,7 +1027,9 @@ impl Bridge {
             };
             let root = PathBuf::from(root_str);
             if let Some(expected) = &filter_cwd {
-                let actual = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                let actual = std::fs::canonicalize(&root)
+                    .map(strip_verbatim_prefix)
+                    .unwrap_or_else(|_| root.clone());
                 if &actual != expected {
                     continue;
                 }
@@ -1159,7 +1161,7 @@ impl Bridge {
         {
             Ok(list) => (translate::models(&list), true),
             Err(error) => {
-                eprintln!("muse-acp: model/list failed: {error}");
+                crate::log_line(&format!("muse-acp: model/list failed: {error}"));
                 (Vec::new(), false)
             }
         };
@@ -1212,8 +1214,8 @@ impl Bridge {
         let config = if servers.is_empty() {
             None
         } else if !lock(&self.granted).iter().any(|name| name == "sessionMcp") {
-            eprintln!(
-                "muse-acp: this muse serve does not take MCP servers per session; ignoring them"
+            crate::log_line(
+                "muse-acp: this muse serve does not take MCP servers per session; ignoring them",
             );
             None
         } else {
@@ -1614,10 +1616,10 @@ impl Bridge {
                     }
                     session.abandoned.insert(turn_id.clone());
                     let _ = waiter.done.send(Ended::Cancelled);
-                    eprintln!(
+                    crate::log_line(&format!(
                         "muse-acp: muse serve did not confirm the stop of {turn_id} within {}s",
                         TIMEOUT_CANCEL_CONFIRM.as_secs()
-                    );
+                    ));
                 }
             });
             let bridge = self.clone();
@@ -1639,7 +1641,7 @@ impl Bridge {
             .request_within("turn/interrupt", params, TIMEOUT_CONTROL)
             .await
         {
-            eprintln!("muse-acp: turn/interrupt failed: {error}");
+            crate::log_line(&format!("muse-acp: turn/interrupt failed: {error}"));
         }
     }
 
@@ -2298,7 +2300,7 @@ impl Bridge {
                 .request_within("userInput/cancel", cancel, TIMEOUT_CONTROL)
                 .await
             {
-                eprintln!("muse-acp: userInput/cancel failed: {error}");
+                crate::log_line(&format!("muse-acp: userInput/cancel failed: {error}"));
             }
         });
     }
@@ -2346,7 +2348,7 @@ impl Bridge {
                         .request_within("approval/decide", decision, TIMEOUT_CONTROL)
                         .await
                     {
-                        eprintln!("muse-acp: approval/decide: {error}");
+                        crate::log_line(&format!("muse-acp: approval/decide: {error}"));
                     }
                 });
             }
@@ -2383,7 +2385,7 @@ impl Bridge {
                 .request_within("approval/decide", decision, TIMEOUT_CONTROL)
                 .await
             {
-                eprintln!("muse-acp: approval/decide: {error}");
+                crate::log_line(&format!("muse-acp: approval/decide: {error}"));
             }
         });
     }
@@ -2434,6 +2436,24 @@ fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
 
 /// Trust-boundary check for client-supplied directories: must be absolute,
 /// exist on disk, and canonicalize cleanly.
+/// Strips Windows extended-length verbatim prefixes (`\\?\C:\...`, `\\?\UNC\...`)
+/// produced by `std::fs::canonicalize` so Muse receives ordinary paths.
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 fn validate_directory(path: &Path) -> Result<PathBuf, Error> {
     if !path.is_absolute() {
         return Err(Error::invalid_params().data(json!(format!(
@@ -2441,12 +2461,14 @@ fn validate_directory(path: &Path) -> Result<PathBuf, Error> {
             path.display()
         ))));
     }
-    std::fs::canonicalize(path).map_err(|error| {
-        Error::invalid_params().data(json!(format!(
-            "directory is not accessible ({}): {error}",
-            path.display()
-        )))
-    })
+    std::fs::canonicalize(path)
+        .map(strip_verbatim_prefix)
+        .map_err(|error| {
+            Error::invalid_params().data(json!(format!(
+                "directory is not accessible ({}): {error}",
+                path.display()
+            )))
+        })
 }
 
 fn usage_update_with_plan(used: u64, size: u64, plan: Option<&Value>) -> SessionUpdate {
@@ -2463,7 +2485,9 @@ fn send(cx: &ConnectionTo<Client>, session_id: &str, update: SessionUpdate) {
     if let Err(error) =
         cx.send_notification(SessionNotification::new(session_id.to_string(), update))
     {
-        eprintln!("muse-acp: could not send a session update: {error:?}");
+        crate::log_line(&format!(
+            "muse-acp: could not send a session update: {error:?}"
+        ));
     }
 }
 
@@ -2584,5 +2608,21 @@ mod tests {
         assert!(session.approvals.is_empty());
         assert!(session.abandoned.is_empty());
         assert!(session.unprompted.is_empty());
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_normalizes_windows_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\me\repo")),
+            PathBuf::from(r"C:\Users\me\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/Users/me/repo")),
+            PathBuf::from("/Users/me/repo")
+        );
     }
 }

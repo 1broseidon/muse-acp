@@ -892,7 +892,7 @@ pub fn mcp_server(
             ))
         }
         McpServer::Sse(sse) => {
-            eprintln!("{}", format_sse_skip(&sse.name));
+            crate::log_line(&format_sse_skip(&sse.name));
             None
         }
         _ => None,
@@ -969,11 +969,26 @@ pub fn turn_input(prompt: &[ContentBlock], cwd: &Path) -> Vec<Value> {
     parts
 }
 
+fn normalize_file_uri_path(decoded: String) -> String {
+    let bytes = decoded.as_bytes();
+    // Drop the RFC 8089 leading slash before a Windows drive letter (`/C:/x` -> `C:/x`).
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        decoded[1..].to_string()
+    } else {
+        decoded
+    }
+}
+
 fn mention(uri: &str, cwd: &Path) -> String {
     let Some(raw) = uri.strip_prefix("file://") else {
         return uri.to_string();
     };
-    let decoded = percent_decode(raw);
+    let decoded = normalize_file_uri_path(percent_decode(raw));
     if let Ok(relative) = Path::new(&decoded).strip_prefix(cwd) {
         let rel = relative.display().to_string();
         if !rel.chars().any(char::is_whitespace) {
@@ -1465,5 +1480,24 @@ mod tests {
         assert_eq!(merged.cached_read_tokens, Some(u64::MAX));
         assert_eq!(merged.cached_write_tokens, Some(u64::MAX));
         assert_eq!(merged.thought_tokens, Some(u64::MAX));
+    }
+
+    #[test]
+    fn windows_file_uri_drops_leading_slash_before_drive_letter() {
+        assert_eq!(
+            mention(
+                "file:///C:/Users/me/repo/src/lib.rs",
+                Path::new("C:/Users/me/repo")
+            ),
+            "@src/lib.rs"
+        );
+        assert_eq!(
+            mention("file:///C:/Other/file.rs", Path::new("C:/Users/me/repo")),
+            "@C:/Other/file.rs"
+        );
+        assert_eq!(
+            mention("file:///tmp/unix.rs", Path::new("/home/me")),
+            "@/tmp/unix.rs"
+        );
     }
 }

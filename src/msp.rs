@@ -440,10 +440,9 @@ async fn read_lines(
         let raw = match outcome {
             LineOutcome::Eof => break,
             LineOutcome::Oversized { bytes, head } => {
-                let _ = writeln!(
-                    std::io::stderr(),
+                crate::log_line(&format!(
                     "muse-acp: dropped an oversized frame ({bytes} bytes)"
-                );
+                ));
                 if let Some(id) = extract_response_id(&head)
                     && let Some(answer) = lock(&pending).remove(&id)
                 {
@@ -467,7 +466,9 @@ async fn read_lines(
         }
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             let preview: String = line.chars().take(MAX_LOG_CHARS).collect();
-            eprintln!("muse-acp: unreadable line from muse serve: {preview}");
+            crate::log_line(&format!(
+                "muse-acp: unreadable line from muse serve: {preview}"
+            ));
             continue;
         };
         let method = message
@@ -617,5 +618,63 @@ mod tests {
         }
         let oversized = format!("normal line\n{}\n", "x".repeat(MAX_STDERR_BYTES + 16));
         forward_stderr_to(std::io::Cursor::new(oversized.into_bytes()), BrokenWriter).await;
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_limit_crlf_exact_bound_and_eof() {
+        assert_eq!(MAX_FRAME_BYTES, 16 * 1024 * 1024);
+
+        // Normal line, exact-limit line (8 bytes including '\n'), 1-byte-over line (9 bytes),
+        // CRLF line, and a partial line at EOF without trailing newline.
+        let input = b"ok\n1234567\n12345678\ncrlf\r\npartial";
+        let mut reader = BufReader::new(std::io::Cursor::new(input.as_slice()));
+
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineOutcome::Line(b"ok\n".to_vec())
+        );
+        // Exactly at max_bytes (8 bytes including '\n') is accepted.
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineOutcome::Line(b"1234567\n".to_vec())
+        );
+        // 1 byte over max_bytes (9 bytes) returns Oversized with preserved prefix, and
+        // still leaves the reader aligned on the next line.
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineOutcome::Oversized {
+                bytes: 9,
+                head: b"12345678".to_vec(),
+            }
+        );
+        // CRLF line.
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineOutcome::Line(b"crlf\r\n".to_vec())
+        );
+        // Partial line at EOF (no trailing '\n').
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineOutcome::Line(b"partial".to_vec())
+        );
+        // Clean EOF afterwards.
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            LineOutcome::Eof
+        );
+
+        // Oversized partial line at EOF (no trailing '\n').
+        let mut eof_over = BufReader::new(std::io::Cursor::new(b"123456789".as_slice()));
+        assert_eq!(
+            read_bounded_line(&mut eof_over, 8).await.unwrap(),
+            LineOutcome::Oversized {
+                bytes: 9,
+                head: b"12345678".to_vec(),
+            }
+        );
+        assert_eq!(
+            read_bounded_line(&mut eof_over, 8).await.unwrap(),
+            LineOutcome::Eof
+        );
     }
 }

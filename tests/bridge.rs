@@ -99,6 +99,7 @@ struct FakeConfig {
     hang_set_approval_mode: bool,
     reissue_approval_on_resume: bool,
     snapshot_history: bool,
+    distinct_turn_id: bool,
 }
 
 impl Default for FakeConfig {
@@ -123,6 +124,7 @@ impl Default for FakeConfig {
             hang_set_approval_mode: false,
             reissue_approval_on_resume: false,
             snapshot_history: false,
+            distinct_turn_id: false,
         }
     }
 }
@@ -2042,6 +2044,45 @@ async fn load_or_resume_while_prompt_is_running_is_refused_without_killing_promp
     .await;
 }
 
+#[tokio::test]
+async fn rekey_handles_server_assigned_turn_id_for_streaming_usage_and_cancel() {
+    // E3: when Muse answers turn/start with turnId != commandId, streaming,
+    // token usage, completion, and cancel must all follow the server turnId.
+    let config = FakeConfig {
+        distinct_turn_id: true,
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, seen| {
+        let session = open(&cx).await;
+        let answer = cx
+            .send_request(prompt(&session, "hello"))
+            .block_task()
+            .await?;
+        assert_eq!(answer.stop_reason, StopReason::EndTurn);
+        let usage = answer.usage.expect("usage must survive rekey");
+        assert_eq!(usage.input_tokens, 12);
+        assert_eq!(usage.output_tokens, 3);
+
+        // Now start a running turn with turnId != commandId and cancel it.
+        let waiting = cx.send_request(prompt(&session, "wait"));
+        seen.until_said("working").await;
+        cx.send_notification(CancelNotification::new(session))?;
+        let cancelled = waiting.block_task().await?;
+        assert_eq!(cancelled.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+    let starts = seen.asked("turn/start");
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[1]["commandId"], "srv-turn-2");
+    let interrupts = seen.asked("turn/interrupt");
+    assert_eq!(interrupts.len(), 1);
+    assert_eq!(
+        interrupts[0]["turnId"], "srv-turn-2",
+        "cancel must interrupt the rekeyed server turnId, not commandId"
+    );
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -2054,6 +2095,7 @@ async fn fake_muse(
     let mut running: Option<String> = None;
     let mut unloaded = false;
     let mut late_admit_cmd: Option<(String, String)> = None;
+    let mut turn_seq: u64 = 0;
     while let Ok(Some(line)) = lines.next_line().await {
         let message: Value = serde_json::from_str(&line).unwrap();
         let Some(method) = message["method"].as_str() else {
@@ -2266,6 +2308,9 @@ async fn fake_muse(
                 }
                 let turn = if config.slow_turn_start {
                     "late-ack-turn".to_string()
+                } else if config.distinct_turn_id {
+                    turn_seq += 1;
+                    format!("srv-turn-{turn_seq}")
                 } else {
                     cmd.clone()
                 };
