@@ -485,3 +485,45 @@ async fn list_answers_on_a_real_host() {
         .expect("list test finished in time")
         .expect("session/list answered cleanly on a real host");
 }
+
+#[tokio::test]
+async fn muse_stderr_arrives_prefixed() {
+    if !require_muse() {
+        return;
+    }
+    let mut adapter = Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+        .args(["--", "--provider", "echo", "--no-session-log"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("muse-acp starts");
+    let stdin = adapter.stdin.take().unwrap();
+    let stdout = adapter.stdout.take().unwrap();
+
+    let conversation = Client.v1().connect_with(
+        ByteStreams::new(stdin.compat_write(), stdout.compat()),
+        async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), conversation)
+        .await
+        .expect("handshake finished in time")
+        .expect("handshake succeeded");
+
+    let output = tokio::time::timeout(Duration::from_secs(10), adapter.wait_with_output())
+        .await
+        .expect("adapter exited cleanly")
+        .expect("wait_with_output succeeded");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("muse serve: exit reason recorded"),
+        "expected prefixed muse serve stderr line, got:\n{stderr}"
+    );
+}

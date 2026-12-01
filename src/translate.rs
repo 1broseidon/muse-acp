@@ -814,6 +814,10 @@ pub fn add_usage(total: Option<Usage>, params: &Value) -> Option<Usage> {
 /// An ACP MCP server as one entry of MSP's `config.mcpServers`, keyed by
 /// name. MSP carries stdio and streamable HTTP; an SSE server has no MSP
 /// transport and is dropped with a note on stderr.
+pub(crate) fn format_sse_skip(name: &str) -> String {
+    format!("muse-acp: Muse has no SSE transport for MCP; skipping {name}")
+}
+
 pub fn mcp_server(
     server: &agent_client_protocol::v1::schema::McpServer,
 ) -> Option<(String, Value)> {
@@ -855,10 +859,7 @@ pub fn mcp_server(
             ))
         }
         McpServer::Sse(sse) => {
-            eprintln!(
-                "muse-acp: Muse has no SSE transport for MCP; skipping {}",
-                sse.name
-            );
+            eprintln!("{}", format_sse_skip(&sse.name));
             None
         }
         _ => None,

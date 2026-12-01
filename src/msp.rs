@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,6 +22,16 @@ use tokio::sync::{mpsc, oneshot};
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum characters logged when a frame cannot be parsed as JSON.
 const MAX_LOG_CHARS: usize = 200;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const MAX_STDERR_LINE_CHARS: usize = 500;
+
+/// User-facing error when the `muse` executable cannot be found.
+pub const MISSING_MUSE_MESSAGE: &str = "Muse Code is not installed. Install it from https://dev.meta.ai (curl -fsSL https://dev.meta.ai/install.sh | bash, or irm https://dev.meta.ai/install.ps1 | iex on Windows), or pass --muse <PATH>.";
+
+/// Resolves the `muse` executable through `PATH` and `PATHEXT` (or as a direct path).
+pub fn resolve_muse(muse: &Path) -> Result<PathBuf, String> {
+    which::which(muse).map_err(|_| MISSING_MUSE_MESSAGE.to_string())
+}
 
 /// Something the host said that was not an answer to one of our requests.
 #[derive(Debug)]
@@ -223,11 +233,14 @@ impl ServeArgs {
     pub fn build_command(&self) -> Command {
         let mut cmd = Command::new(&self.muse);
         cmd.args(self.command_args())
+            .env("MUSE_NO_AUTO_UPDATE", "1")
             .env_remove("META_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd
     }
 }
@@ -238,11 +251,55 @@ impl ServeArgs {
 /// prefers it over the account login, and this adapter exists to run on the
 /// person's subscription. A key stored with `muse auth set` is unaffected.
 pub fn spawn(args: &ServeArgs) -> std::io::Result<(Child, Msp, mpsc::UnboundedReceiver<Event>)> {
+    let (child, msp, events, _stderr) = spawn_with_stderr(args)?;
+    Ok((child, msp, events))
+}
+
+/// Like [`spawn`], also returning the handle for the stderr-forwarding task so
+/// callers can drain remaining lines before process exit.
+pub(crate) fn spawn_with_stderr(
+    args: &ServeArgs,
+) -> std::io::Result<(
+    Child,
+    Msp,
+    mpsc::UnboundedReceiver<Event>,
+    tokio::task::JoinHandle<()>,
+)> {
     let mut child = args.build_command().spawn()?;
     let stdin = child.stdin.take().expect("stdin was piped");
     let stdout = child.stdout.take().expect("stdout was piped");
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let stderr_task = tokio::spawn(forward_stderr(stderr));
     let (msp, events) = Msp::connect(stdout, stdin);
-    Ok((child, msp, events))
+    Ok((child, msp, events, stderr_task))
+}
+
+pub(crate) fn format_stderr_line(raw: &[u8]) -> Option<String> {
+    let decoded = String::from_utf8_lossy(raw);
+    let trimmed = decoded.trim_end_matches(['\n', '\r']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = trimmed.strip_prefix("muse serve: ").unwrap_or(trimmed);
+    let truncated: String = body.chars().take(MAX_STDERR_LINE_CHARS).collect();
+    Some(format!("muse serve: {truncated}"))
+}
+
+async fn forward_stderr(stderr: impl AsyncRead + Unpin) {
+    let mut reader = BufReader::new(stderr);
+    while let Ok(outcome) = read_bounded_line(&mut reader, MAX_STDERR_BYTES).await {
+        match outcome {
+            LineOutcome::Eof => break,
+            LineOutcome::Oversized(bytes) => {
+                eprintln!("muse serve: <dropped oversized stderr line ({bytes} bytes)>");
+            }
+            LineOutcome::Line(raw) => {
+                if let Some(line) = format_stderr_line(&raw) {
+                    eprintln!("{line}");
+                }
+            }
+        }
+    }
 }
 
 /// A fresh MSP idempotency handle. Every command carries one, and the host
@@ -384,4 +441,49 @@ async fn read_lines(
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn spawn_sets_no_auto_update_and_drops_the_api_key() {
+        let args = ServeArgs::new(
+            PathBuf::from("muse"),
+            vec![("reasoning_effort".to_string(), "high".to_string())],
+            false,
+            vec!["--provider".to_string(), "echo".to_string()],
+        );
+        let cmd = args.build_command();
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.as_std().get_envs().collect();
+        assert!(
+            envs.contains(&(OsStr::new("MUSE_NO_AUTO_UPDATE"), Some(OsStr::new("1")))),
+            "expected MUSE_NO_AUTO_UPDATE=1 in {envs:?}"
+        );
+        assert!(
+            envs.contains(&(OsStr::new("META_API_KEY"), None)),
+            "expected META_API_KEY removal in {envs:?}"
+        );
+    }
+
+    #[test]
+    fn stderr_lines_are_prefixed_and_truncated() {
+        assert_eq!(
+            format_stderr_line(b"exit reason recorded: stdin_closed\n").as_deref(),
+            Some("muse serve: exit reason recorded: stdin_closed")
+        );
+        assert_eq!(
+            format_stderr_line(b"muse serve: exit reason recorded: stdin_closed\r\n").as_deref(),
+            Some("muse serve: exit reason recorded: stdin_closed")
+        );
+        let huge = format!("{}\n", "x".repeat(800));
+        let formatted = format_stderr_line(huge.as_bytes()).unwrap();
+        assert!(formatted.starts_with("muse serve: "));
+        assert_eq!(
+            formatted.len(),
+            "muse serve: ".len() + MAX_STDERR_LINE_CHARS
+        );
+    }
 }

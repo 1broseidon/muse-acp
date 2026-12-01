@@ -614,7 +614,7 @@ async fn a_session_without_an_id_names_muse_and_its_version() {
     with_agent_config(config, async |cx, _| {
         initialize(&cx).await;
         let err = cx
-            .send_request(NewSessionRequest::new("/tmp"))
+            .send_request(NewSessionRequest::new(std::env::temp_dir()))
             .block_task()
             .await
             .expect_err("missing sessionId must fail");
@@ -709,7 +709,7 @@ async fn a_silent_host_times_out_session_new() {
     with_agent_config(config, async |cx, _| {
         initialize(&cx).await;
         let err = cx
-            .send_request(NewSessionRequest::new("/tmp"))
+            .send_request(NewSessionRequest::new(std::env::temp_dir()))
             .block_task()
             .await
             .expect_err("silent session/start must time out");
@@ -941,7 +941,7 @@ async fn a_session_with_no_model_shows_muses_default() {
     with_agent_config(config, async |cx, _| {
         initialize(&cx).await;
         let session = cx
-            .send_request(NewSessionRequest::new("/tmp"))
+            .send_request(NewSessionRequest::new(std::env::temp_dir()))
             .block_task()
             .await?;
         let opts = session.config_options.expect("config options");
@@ -967,7 +967,7 @@ async fn ask_first_sends_the_ask_me_profile() {
     let seen = with_agent_config(config, async |cx, _| {
         initialize(&cx).await;
         let session = cx
-            .send_request(NewSessionRequest::new("/tmp"))
+            .send_request(NewSessionRequest::new(std::env::temp_dir()))
             .block_task()
             .await?;
         let meta = session.meta.expect("posture _meta present");
@@ -1419,6 +1419,42 @@ exit 42
             "stderr should report host exit, got: {stderr}"
         );
     }
+}
+
+#[tokio::test]
+async fn invalid_directories_are_refused() {
+    let seen = with_agent(async |cx, _| {
+        initialize(&cx).await;
+        let rel = cx
+            .send_request(NewSessionRequest::new("relative/path"))
+            .block_task()
+            .await
+            .expect_err("relative cwd must be refused");
+        assert_eq!(rel.code, ErrorCode::InvalidParams);
+
+        let missing = std::env::temp_dir().join("muse-acp-does-not-exist-99999999");
+        let bad_cwd = cx
+            .send_request(NewSessionRequest::new(&missing))
+            .block_task()
+            .await
+            .expect_err("non-existent cwd must be refused");
+        assert_eq!(bad_cwd.code, ErrorCode::InvalidParams);
+
+        let bad_extra = cx
+            .send_request(
+                NewSessionRequest::new(std::env::temp_dir()).additional_directories(vec![missing]),
+            )
+            .block_task()
+            .await
+            .expect_err("non-existent additional directory must be refused");
+        assert_eq!(bad_extra.code, ErrorCode::InvalidParams);
+        Ok(())
+    })
+    .await;
+    assert!(
+        seen.asked("session/start").is_empty(),
+        "invalid directories must never reach Muse"
+    );
 }
 
 /// A Muse host with just enough behaviour for the tests above.

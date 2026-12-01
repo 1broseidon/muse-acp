@@ -187,21 +187,43 @@ pub fn run(command: Command) -> ExitCode {
     }
 }
 
-async fn run_serve(options: Options) -> ExitCode {
+/// Ensures `muse serve` is killed and reaped even if the task unwinds.
+struct ChildGuard(Option<tokio::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.start_kill();
+            let _ = child.try_wait();
+        }
+    }
+}
+
+async fn run_serve(mut options: Options) -> ExitCode {
+    let resolved = match msp::resolve_muse(&options.muse) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("muse-acp: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!("muse-acp: using muse at {}", resolved.display());
+    options.muse = resolved;
     let serve_args = options.to_serve_args();
     let bridge_options = bridge::BridgeOptions {
         disable_sandbox: serve_args.disable_sandbox(),
     };
-    let (mut child, msp, events) = match msp::spawn(&serve_args) {
+    let (child, msp, events, stderr_task) = match msp::spawn_with_stderr(&serve_args) {
         Ok(started) => started,
         Err(error) => {
             eprintln!(
-                "muse-acp: could not start `{} serve`: {error}. Install Muse Code, or pass --muse <PATH>.",
+                "muse-acp: could not start `{} serve`: {error}",
                 options.muse.display()
             );
             return ExitCode::FAILURE;
         }
     };
+    let mut guard = ChildGuard(Some(child));
     let served = bridge::serve_with_options(
         agent_client_protocol::Stdio::new(),
         msp,
@@ -210,14 +232,19 @@ async fn run_serve(options: Options) -> ExitCode {
     )
     .await;
     // The bridge has dropped its end of the host's stdin, which is how
-    // `muse serve` is told to shut down; it gets a moment to do so cleanly.
-    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(res) => res.ok(),
-        Err(_) => {
-            let _ = child.kill().await;
-            child.wait().await.ok()
+    // `muse serve` is told to shut down; it gets 5s before kill and reap.
+    let status = if let Some(mut child) = guard.0.take() {
+        match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(res) => res.ok(),
+            Err(_) => {
+                let _ = child.kill().await;
+                child.wait().await.ok()
+            }
         }
+    } else {
+        None
     };
+    let _ = tokio::time::timeout(Duration::from_millis(250), stderr_task).await;
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.message == bridge::HOST_EXITED => {
@@ -237,8 +264,15 @@ async fn run_serve(options: Options) -> ExitCode {
 /// `muse login`, run in the terminal the client opened for it. The child
 /// inherits that terminal, so its browser code and prompts are the person's.
 fn run_login(muse: &Path) -> ExitCode {
+    let resolved = match msp::resolve_muse(muse) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("muse-acp: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     println!("Starting `muse login`. Approve the code in your browser.");
-    match std::process::Command::new(muse)
+    match std::process::Command::new(&resolved)
         .arg("login")
         .env("MUSE_NO_AUTO_UPDATE", "1")
         .env_remove("META_API_KEY")
@@ -429,5 +463,56 @@ mod tests {
             CLASSIFIER.iter().any(|needle| serialized.contains(needle)),
             "serialized error `{serialized}` did not match Hotline's AgentAuth classifier"
         );
+    }
+
+    #[test]
+    fn logs_never_carry_mcp_headers_or_env() {
+        use agent_client_protocol::v1::schema::{
+            EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
+        };
+        let secret_token = "Bearer super-secret-hotline-token-999";
+        let secret_env = "sk-top-secret-env-value-888";
+
+        let http = McpServer::Http(
+            McpServerHttp::new("hotline", "http://127.0.0.1:9999/mcp")
+                .headers(vec![HttpHeader::new("Authorization", secret_token)]),
+        );
+        let stdio = McpServer::Stdio(
+            McpServerStdio::new("local-tool", "/usr/bin/env")
+                .env(vec![EnvVariable::new("SECRET_API_KEY", secret_env)]),
+        );
+        let sse = McpServer::Sse(
+            McpServerSse::new("legacy-sse", "http://127.0.0.1:9999/sse")
+                .headers(vec![HttpHeader::new("Authorization", secret_token)]),
+        );
+
+        assert!(translate::mcp_server(&http).is_some());
+        assert!(translate::mcp_server(&stdio).is_some());
+        let sse_log = translate::format_sse_skip(match &sse {
+            McpServer::Sse(s) => &s.name,
+            _ => unreachable!(),
+        });
+        let rpc_log = format!(
+            "muse-acp: model/list failed: {}",
+            msp::RpcError {
+                code: -32603,
+                message: "method failed".to_string(),
+                data: Some(serde_json::json!({
+                    "kind": "internal",
+                    "headers": {"Authorization": secret_token},
+                    "env": {"SECRET_API_KEY": secret_env}
+                })),
+            }
+        );
+        let stderr_log = msp::format_stderr_line(b"exit reason recorded: stdin_closed\n").unwrap();
+        let auth_log = serde_json::to_string(&bridge::auth_required_error()).unwrap();
+
+        for line in [&sse_log, &rpc_log, &stderr_log, &auth_log] {
+            assert!(!line.contains(secret_token), "token leaked in log: {line}");
+            assert!(
+                !line.contains(secret_env),
+                "env secret leaked in log: {line}"
+            );
+        }
     }
 }

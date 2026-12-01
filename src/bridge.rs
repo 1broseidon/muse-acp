@@ -679,7 +679,7 @@ impl Bridge {
             request.cwd,
             &request.additional_directories,
             &request.mcp_servers,
-        );
+        )?;
         let mut params = json!({"commandId": command_id(), "workspaceRoots": opening.roots});
         if let Some(config) = &opening.config {
             params["config"] = config.clone();
@@ -715,7 +715,7 @@ impl Bridge {
             request.cwd,
             &request.additional_directories,
             &request.mcp_servers,
-        );
+        )?;
         let resumed = self
             .resume(&request.session_id.0, opening.config.clone(), true, None)
             .await?;
@@ -747,7 +747,7 @@ impl Bridge {
             request.cwd,
             &request.additional_directories,
             &request.mcp_servers,
-        );
+        )?;
         let resumed = self
             .resume(&request.session_id.0, opening.config.clone(), false, None)
             .await?;
@@ -801,10 +801,10 @@ impl Bridge {
         &self,
         request: ListSessionsRequest,
     ) -> Result<ListSessionsResponse, Error> {
-        let filter_cwd = request
-            .cwd
-            .as_deref()
-            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        let filter_cwd = match request.cwd.as_deref() {
+            Some(path) => Some(validate_directory(path)?),
+            None => None,
+        };
         let mut params = json!({});
         if let Some(cursor) = request.cursor {
             params["cursor"] = json!(cursor);
@@ -972,8 +972,17 @@ impl Bridge {
     }
 
     /// A session's directory, folders and MCP servers, as MSP takes them.
-    fn opening(&self, cwd: PathBuf, additional: &[PathBuf], servers: &[McpServer]) -> Opening {
-        let roots = workspace_roots(&cwd, additional);
+    fn opening(
+        &self,
+        cwd: PathBuf,
+        additional: &[PathBuf],
+        servers: &[McpServer],
+    ) -> Result<Opening, Error> {
+        let canonical_cwd = validate_directory(&cwd)?;
+        let mut roots = vec![canonical_cwd.display().to_string()];
+        for dir in additional {
+            roots.push(validate_directory(dir)?.display().to_string());
+        }
         let config = if servers.is_empty() {
             None
         } else if !lock(&self.granted).iter().any(|name| name == "sessionMcp") {
@@ -986,7 +995,11 @@ impl Bridge {
                 servers.iter().filter_map(translate::mcp_server).collect();
             Some(json!({"mcpServers": servers}))
         };
-        Opening { cwd, roots, config }
+        Ok(Opening {
+            cwd: canonical_cwd,
+            roots,
+            config,
+        })
     }
 
     async fn prompt(&self, request: PromptRequest) -> Result<PromptResponse, Error> {
@@ -1826,15 +1839,21 @@ fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// The session's directory first, then the extra folders, as MSP wants them:
-/// absolute, canonical, existing. A path that cannot be canonicalized is
-/// passed as given, and Muse says what is wrong with it.
-fn workspace_roots(cwd: &Path, additional: &[PathBuf]) -> Vec<String> {
-    std::iter::once(cwd)
-        .chain(additional.iter().map(PathBuf::as_path))
-        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
-        .map(|path| path.display().to_string())
-        .collect()
+/// Trust-boundary check for client-supplied directories: must be absolute,
+/// exist on disk, and canonicalize cleanly.
+fn validate_directory(path: &Path) -> Result<PathBuf, Error> {
+    if !path.is_absolute() {
+        return Err(Error::invalid_params().data(json!(format!(
+            "directory must be absolute: {}",
+            path.display()
+        ))));
+    }
+    std::fs::canonicalize(path).map_err(|error| {
+        Error::invalid_params().data(json!(format!(
+            "directory is not accessible ({}): {error}",
+            path.display()
+        )))
+    })
 }
 
 fn usage_update_with_plan(used: u64, size: u64, plan: Option<&Value>) -> SessionUpdate {
