@@ -33,6 +33,33 @@ use tokio::sync::{mpsc, oneshot};
 
 /// The auth method id a client runs as `muse-acp login`.
 pub const LOGIN_METHOD: &str = "muse-login";
+/// Minimum Muse Code version supported by this adapter.
+pub const MIN_MUSE: &str = "1.4.25";
+/// Muse Code version this adapter was tested against.
+pub const TESTED_MUSE: &str = "1.4.25";
+/// Stable MSP schema fingerprint from `TESTED_MUSE`.
+pub const TESTED_FINGERPRINT: &str =
+    "sha256:6bf518067b065a503ea7d4f081a44fc056b532cf4b362a1894024863b25fb2aa";
+/// Experimental MSP schema fingerprint from `TESTED_MUSE`.
+pub const TESTED_EXPERIMENTAL_FINGERPRINT: &str =
+    "sha256:47a1c9ffd261dc7b0ca216aff5864e1b5bd33a52a7d9c4bc1897e4e3f3d98753";
+
+/// Notifications we expect from `muse serve` that require no ACP action.
+const IGNORED_NOTIFICATIONS: &[&str] = &[
+    "session/started",
+    "session/statusChanged",
+    "turn/foregroundCompleted",
+    "session/branchChanged",
+    "approval/requested",
+    "approval/reviewing",
+    "userInput/requested",
+    "userInput/settled",
+    "session/contextUsage",
+    "usage/changed",
+    "session/permissionProfileChanged",
+    "session/listChanged",
+    "account/changed",
+];
 
 /// Runs the agent until the client hangs up or the host exits.
 pub async fn serve(
@@ -43,6 +70,8 @@ pub async fn serve(
     let bridge = Arc::new(Bridge {
         msp,
         granted: Mutex::default(),
+        host: Mutex::default(),
+        warned: Mutex::default(),
         sessions: Mutex::default(),
     });
     let router = bridge.clone();
@@ -182,10 +211,25 @@ struct SteerResponse {
     reason: Option<String>,
 }
 
+#[derive(Clone, Default)]
+#[allow(dead_code)]
+struct HostInfo {
+    version: String,
+    schema_version: u64,
+    fingerprint: String,
+    experimental_fingerprint: String,
+    experimental_api: bool,
+    ephemeral: bool,
+}
+
 struct Bridge {
     msp: Msp,
     /// The MSP capabilities the host granted at `initialize`.
     granted: Mutex<Vec<String>>,
+    /// Host metadata negotiated at `initialize`.
+    host: Mutex<HostInfo>,
+    /// Keys of one-time warnings already written to stderr.
+    warned: Mutex<HashSet<String>>,
     sessions: Mutex<HashMap<String, Session>>,
 }
 
@@ -234,19 +278,140 @@ enum Ended {
 }
 
 impl Bridge {
+    fn host_version(&self) -> String {
+        let v = lock(&self.host).version.clone();
+        if v.is_empty() {
+            "unknown".to_string()
+        } else {
+            v
+        }
+    }
+
+    fn warn_once(&self, key: &str, message: impl AsRef<str>) {
+        if lock(&self.warned).insert(key.to_string()) {
+            eprintln!("muse-acp: {}", message.as_ref());
+        }
+    }
+
+    fn shape_drift(&self, method: &str, field: &str) -> Error {
+        Error::internal_error().data(json!(format!(
+            "muse serve {} answered {method} without {field}; this muse-acp may be too old for it",
+            self.host_version()
+        )))
+    }
+
     async fn initialize(&self, request: InitializeRequest) -> Result<InitializeResponse, Error> {
         let client = json!({
             // MSP wants a machine identifier here: lowercase, digits, underscores.
             "clientInfo": {"name": "muse_acp", "version": env!("CARGO_PKG_VERSION")},
             // An ACP client has no dialog for Muse's own questions; declining
             // them makes Muse settle without asking rather than wait forever.
-            "capabilities": {"requestedCapabilities": ["sessionMcp"], "userInputDialogs": false},
+            // `experimentalApi` is needed for subscription usage and account checks.
+            "capabilities": {
+                "requestedCapabilities": ["sessionMcp"],
+                "userInputDialogs": false,
+                "experimentalApi": true,
+            },
         });
         let host = self
             .msp
             .request("initialize", client)
             .await
             .map_err(refused)?;
+        let muse_version = host
+            .pointer("/serverInfo/version")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let schema_version = host.pointer("/schema/version").and_then(Value::as_u64);
+        match schema_version {
+            Some(1) => {}
+            Some(other) => {
+                let message = format!(
+                    "Muse Code {muse_version} speaks MSP schema {other}; this muse-acp speaks 1. Update muse-acp."
+                );
+                eprintln!("muse-acp: {message}");
+                return Err(Error::new(-32603, message));
+            }
+            None => {
+                let message = format!(
+                    "Muse Code {muse_version} answered initialize without schema.version; this muse-acp may be too old for it."
+                );
+                eprintln!("muse-acp: {message}");
+                return Err(Error::new(-32603, message));
+            }
+        }
+        if let Some(epoch) = host
+            .pointer("/schema/compatibilityEpoch")
+            .and_then(Value::as_u64)
+            && epoch != 0
+        {
+            let message = format!(
+                "Muse Code {muse_version} speaks MSP schema 1 (compatibility epoch {epoch}); this muse-acp speaks epoch 0. Update muse-acp."
+            );
+            eprintln!("muse-acp: {message}");
+            return Err(Error::new(-32603, message));
+        }
+        if let (Some(actual), Some(minimum)) =
+            (parse_version(&muse_version), parse_version(MIN_MUSE))
+            && actual < minimum
+        {
+            let message = format!(
+                "Muse Code {muse_version} is older than {MIN_MUSE}. Run `muse` once to update it."
+            );
+            eprintln!("muse-acp: {message}");
+            return Err(Error::new(-32603, message));
+        }
+
+        let experimental_api = host
+            .get("experimentalApi")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !experimental_api {
+            self.warn_once(
+                "experimentalApi:false",
+                format!(
+                    "muse serve {muse_version} declined experimentalApi; plan usage and account checks are disabled"
+                ),
+            );
+        }
+        let fingerprint = host
+            .pointer("/schema/fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let experimental_fingerprint = host
+            .pointer("/schema/experimentalFingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let ephemeral = host.get("sessionDurability").and_then(Value::as_str) == Some("ephemeral");
+        let fp_mismatch = !fingerprint.is_empty() && fingerprint != TESTED_FINGERPRINT;
+        let exp_fp_mismatch = experimental_api
+            && !experimental_fingerprint.is_empty()
+            && experimental_fingerprint != TESTED_EXPERIMENTAL_FINGERPRINT;
+        if muse_version != TESTED_MUSE || fp_mismatch || exp_fp_mismatch {
+            let shown_fp = if fingerprint.is_empty() {
+                "unknown"
+            } else {
+                &fingerprint
+            };
+            self.warn_once(
+                "host:version_mismatch",
+                format!(
+                    "running on Muse {muse_version} (schema {shown_fp}); tested on {TESTED_MUSE}"
+                ),
+            );
+        }
+
+        *lock(&self.host) = HostInfo {
+            version: muse_version.clone(),
+            schema_version: 1,
+            fingerprint,
+            experimental_fingerprint,
+            experimental_api,
+            ephemeral,
+        };
         self.msp.notify("initialized", None);
         *lock(&self.granted) = host
             .get("grantedCapabilities")
@@ -267,6 +432,11 @@ impl Bridge {
             .args(vec!["login".to_string()]);
         let mut meta = serde_json::Map::new();
         meta.insert("steering".to_string(), json!({"supported": true}));
+        let mut agent_meta = serde_json::Map::new();
+        agent_meta.insert(
+            "muse".to_string(),
+            json!({"version": muse_version, "schema": 1}),
+        );
         let version = request.protocol_version.min(ProtocolVersion::V1);
         Ok(
             InitializeResponse::new(version)
@@ -288,7 +458,8 @@ impl Bridge {
                 .auth_methods(vec![AuthMethod::Terminal(login)])
                 .agent_info(
                     Implementation::new("muse-acp", env!("CARGO_PKG_VERSION"))
-                        .title("Muse Code".to_string()),
+                        .title("Muse Code".to_string())
+                        .meta(agent_meta),
                 )
                 .meta(meta),
         )
@@ -310,7 +481,7 @@ impl Bridge {
             .await
             .map_err(refused)?;
         let session = started.get("session").unwrap_or(&Value::Null);
-        let (id, modes, options) = self.adopt(session, opening, false).await?;
+        let (id, modes, options) = self.adopt(session, "session/start", opening, false).await?;
         Ok(NewSessionResponse::new(id)
             .modes(modes)
             .config_options(options))
@@ -338,7 +509,7 @@ impl Bridge {
             }
         }
         let session = resumed.get("session").unwrap_or(&Value::Null);
-        let (_, modes, options) = self.adopt(session, opening, true).await?;
+        let (_, modes, options) = self.adopt(session, "session/resume", opening, true).await?;
         Ok(LoadSessionResponse::new()
             .modes(modes)
             .config_options(options))
@@ -359,7 +530,7 @@ impl Bridge {
             .resume(&request.session_id.0, opening.config.clone(), false)
             .await?;
         let session = resumed.get("session").unwrap_or(&Value::Null);
-        let (_, modes, options) = self.adopt(session, opening, true).await?;
+        let (_, modes, options) = self.adopt(session, "session/resume", opening, true).await?;
         Ok(ResumeSessionResponse::new()
             .modes(modes)
             .config_options(options))
@@ -392,15 +563,14 @@ impl Bridge {
     async fn adopt(
         &self,
         session: &Value,
+        source_method: &str,
         opening: Opening,
         roots_pending: bool,
     ) -> Result<(String, SessionModeState, Vec<SessionConfigOption>), Error> {
         let id = session
             .get("sessionId")
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::internal_error().data(json!("muse serve opened a session without an id"))
-            })?
+            .ok_or_else(|| self.shape_drift(source_method, "session.sessionId"))?
             .to_string();
         // The pickers are a convenience; a host that cannot list its models
         // still runs the conversation on its default.
@@ -507,10 +677,19 @@ impl Bridge {
         }
         match started {
             Ok(result) => {
-                let turn = result
-                    .get("turnId")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&command);
+                let turn = match result.get("turnId").and_then(Value::as_str) {
+                    Some(turn) => turn,
+                    None => {
+                        self.warn_once(
+                            "missing:turn/start.turnId",
+                            format!(
+                                "muse serve {} answered turn/start without turnId; falling back to commandId",
+                                self.host_version()
+                            ),
+                        );
+                        &command
+                    }
+                };
                 if turn != command {
                     self.rekey(&session_id, &command, turn);
                 }
@@ -722,6 +901,12 @@ impl Bridge {
 
     fn notice(self: &Arc<Self>, cx: &ConnectionTo<Client>, method: &str, params: &Value) {
         let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+            if !IGNORED_NOTIFICATIONS.contains(&method) {
+                self.warn_once(
+                    &format!("unknown:{method}"),
+                    format!("ignoring {method} from muse serve {}", self.host_version()),
+                );
+            }
             return;
         };
         let text = |name: &str| params.get(name).and_then(Value::as_str).map(str::to_string);
@@ -750,7 +935,9 @@ impl Bridge {
                         session.running = None;
                     }
                     if let Some(waiter) = session.waiting.remove(&turn) {
-                        let _ = waiter.done.send(ended(params, waiter.usage));
+                        let _ = waiter
+                            .done
+                            .send(ended(params, waiter.usage, &self.host_version()));
                     }
                 }
                 "session/tokenUsage" => {
@@ -823,7 +1010,13 @@ impl Bridge {
                     }
                     session.running = None;
                 }
-                _ => {}
+                other if IGNORED_NOTIFICATIONS.contains(&other) => {}
+                other => {
+                    self.warn_once(
+                        &format!("unknown:{other}"),
+                        format!("ignoring {other} from muse serve {}", self.host_version()),
+                    );
+                }
             }
         }
         for update in updates {
@@ -888,7 +1081,7 @@ impl Bridge {
     }
 }
 
-fn ended(params: &Value, usage: Option<Usage>) -> Ended {
+fn ended(params: &Value, usage: Option<Usage>, host_version: &str) -> Ended {
     match params.get("terminal").and_then(Value::as_str) {
         Some("completed") => {
             let reported = params
@@ -897,7 +1090,13 @@ fn ended(params: &Value, usage: Option<Usage>) -> Ended {
             Ended::Completed(usage.or(reported))
         }
         Some("cancelled") => Ended::Cancelled,
-        _ => {
+        None => Ended::Failed {
+            kind: "shapeDrift".to_string(),
+            message: format!(
+                "muse serve {host_version} answered turn/completed without terminal; this muse-acp may be too old for it"
+            ),
+        },
+        Some(_) => {
             let error = params.get("error");
             let kind = error
                 .and_then(|error| error.get("kind"))
@@ -914,6 +1113,15 @@ fn ended(params: &Value, usage: Option<Usage>) -> Ended {
             }
         }
     }
+}
+
+fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let core = raw.split(['-', '+', ' ']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
 }
 
 /// The session's directory first, then the extra folders, as MSP wants them:

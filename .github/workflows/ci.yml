@@ -46,6 +46,10 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "MUSE_ACP_REQUIRE_LIVE=1" >> "$GITHUB_ENV"
 
+      - name: Check MSP schema drift (switched off pending Q8 approval)
+        if: ${{ false && github.event_name == 'schedule' }}
+        run: python3 tests/schema/check_drift.py
+
       - run: cargo test --locked
 
   windows:
@@ -56,4 +60,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --all-targets --locked
+      - name: Check MSP schema drift (switched off pending Q8 approval)
+        if: ${{ false && github.event_name == 'schedule' }}
+        run: python3 tests/schema/check_drift.py
+
       - run: cargo test --locked --lib --test bridge

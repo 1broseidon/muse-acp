@@ -72,8 +72,39 @@ impl Seen {
     }
 }
 
+#[derive(Clone)]
+struct FakeConfig {
+    muse_version: String,
+    schema_version: u64,
+    compatibility_epoch: u64,
+    experimental_api: bool,
+    omit_session_id: bool,
+}
+
+impl Default for FakeConfig {
+    fn default() -> Self {
+        Self {
+            muse_version: bridge::TESTED_MUSE.to_string(),
+            schema_version: 1,
+            compatibility_epoch: 0,
+            experimental_api: true,
+            omit_session_id: false,
+        }
+    }
+}
+
 /// Runs `body` as an ACP client against the bridge and a fake host.
 async fn with_agent<F>(body: F) -> Seen
+where
+    F: AsyncFnOnce(
+        ConnectionTo<agent_client_protocol::Agent>,
+        Seen,
+    ) -> Result<(), agent_client_protocol::Error>,
+{
+    with_agent_config(FakeConfig::default(), body).await
+}
+
+async fn with_agent_config<F>(config: FakeConfig, body: F) -> Seen
 where
     F: AsyncFnOnce(
         ConnectionTo<agent_client_protocol::Agent>,
@@ -84,7 +115,7 @@ where
     let (client_io, agent_io) = tokio::io::duplex(1 << 16);
     let (bridge_io, host_io) = tokio::io::duplex(1 << 16);
 
-    tokio::spawn(fake_muse(host_io, seen.host.clone()));
+    tokio::spawn(fake_muse(host_io, seen.host.clone(), config));
     let (bridge_read, bridge_write) = tokio::io::split(bridge_io);
     let (msp, events) = Msp::connect(bridge_read, bridge_write);
     let (agent_read, agent_write) = tokio::io::split(agent_io);
@@ -488,8 +519,77 @@ async fn the_pickers_set_muses_mode_model_and_effort() {
     );
 }
 
+#[tokio::test]
+async fn an_unknown_schema_version_refuses_initialize_with_an_update_hint() {
+    let config = FakeConfig {
+        schema_version: 2,
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        let err = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await
+            .expect_err("schema v2 must be refused");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(
+            err.message.contains("schema 2") && err.message.contains("Update muse-acp"),
+            "unexpected message: {}",
+            err.message
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_old_muse_is_refused_by_name() {
+    let config = FakeConfig {
+        muse_version: "1.4.7".to_string(),
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        let err = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await
+            .expect_err("old Muse must be refused");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(
+            err.message.contains("1.4.7") && err.message.contains(bridge::MIN_MUSE),
+            "unexpected message: {}",
+            err.message
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_without_an_id_names_muse_and_its_version() {
+    let config = FakeConfig {
+        omit_session_id: true,
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        initialize(&cx).await;
+        let err = cx
+            .send_request(NewSessionRequest::new("/tmp"))
+            .block_task()
+            .await
+            .expect_err("missing sessionId must fail");
+        let text = format!("{} {:?}", err.message, err.data);
+        assert!(
+            text.contains("muse serve") && text.contains(bridge::TESTED_MUSE),
+            "expected Muse version in error, got: {text}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
 /// A Muse host with just enough behaviour for the tests above.
-async fn fake_muse(io: DuplexStream, asked: Arc<Mutex<Vec<(String, Value)>>>) {
+async fn fake_muse(io: DuplexStream, asked: Arc<Mutex<Vec<(String, Value)>>>, config: FakeConfig) {
     let (read, mut write) = tokio::io::split(io);
     let mut lines = BufReader::new(read).lines();
     let mut running: Option<String> = None;
@@ -514,20 +614,31 @@ async fn fake_muse(io: DuplexStream, asked: Arc<Mutex<Vec<(String, Value)>>>) {
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
                     "muse serve refuses a clientInfo.name like {name:?}"
                 );
+                assert_eq!(params["capabilities"]["experimentalApi"], true);
                 answer(
                     &mut write,
                     &id,
-                    json!({"grantedCapabilities": ["sessionMcp"], "sessionDurability": "durable"}),
+                    json!({
+                        "serverInfo": {"name": "muse", "version": config.muse_version},
+                        "schema": {
+                            "version": config.schema_version,
+                            "fingerprint": bridge::TESTED_FINGERPRINT,
+                            "experimentalFingerprint": bridge::TESTED_EXPERIMENTAL_FINGERPRINT,
+                            "compatibilityEpoch": config.compatibility_epoch,
+                        },
+                        "grantedCapabilities": ["sessionMcp"],
+                        "experimentalApi": config.experimental_api,
+                        "sessionDurability": "durable",
+                    }),
                 )
                 .await
             }
             "session/start" => {
-                answer(
-                    &mut write,
-                    &id,
-                    json!({"session": session_object("s-1"), "viewCursor": ""}),
-                )
-                .await
+                let mut sess = session_object("s-1");
+                if config.omit_session_id {
+                    sess.as_object_mut().unwrap().remove("sessionId");
+                }
+                answer(&mut write, &id, json!({"session": sess, "viewCursor": ""})).await
             }
             "session/resume" => {
                 let history = json!({"mode": "inline", "snapshot": null, "items": [
