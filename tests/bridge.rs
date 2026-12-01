@@ -94,6 +94,9 @@ struct FakeConfig {
     listed_sessions: Option<Value>,
     ephemeral: bool,
     set_profile_error: Option<(i64, String, String)>,
+    slow_resume: bool,
+    slow_turn_start: bool,
+    hang_set_approval_mode: bool,
 }
 
 impl Default for FakeConfig {
@@ -113,6 +116,9 @@ impl Default for FakeConfig {
             listed_sessions: None,
             ephemeral: false,
             set_profile_error: None,
+            slow_resume: false,
+            slow_turn_start: false,
+            hang_set_approval_mode: false,
         }
     }
 }
@@ -1627,6 +1633,189 @@ async fn tightening_away_from_allow_all_fails_without_changing_mode_or_approval(
     assert_eq!(approval_calls[0]["mode"], "allowAll");
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancel_targets_queued_prompt_not_running_wake_turn() {
+    // B1: When a wake turn is running and a prompt is queued behind it,
+    // cancel must aim at the prompt's own waiter (never the wake turn) and
+    // end the prompt within 10s even if Muse ignores the interrupt.
+    let config = FakeConfig {
+        ignore_interrupt: true,
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, seen| {
+        let session = open(&cx).await;
+        cx.send_request(prompt(&session, "start-wake"))
+            .block_task()
+            .await?;
+        let waiting = cx.send_request(prompt(&session, "queued-behind-wake"));
+        for _ in 0..200 {
+            if seen.asked("turn/start").len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cx.send_notification(CancelNotification::new(session))?;
+        let answer = waiting.block_task().await?;
+        assert_eq!(answer.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+    let queued_cmd = seen.asked("turn/start")[1]["commandId"].clone();
+    let interrupts = seen.asked("turn/interrupt");
+    assert_eq!(interrupts.len(), 1);
+    assert_eq!(interrupts[0]["turnId"], queued_cmd);
+    assert_ne!(interrupts[0]["turnId"], "wake-1");
+}
+
+#[tokio::test]
+async fn cancel_before_turn_start_ack_skips_retry_or_interrupts_on_ack() {
+    // B2 part 1: cancel during idle-session resume must skip the retried turn/start.
+    let config = FakeConfig {
+        slow_resume: true,
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, seen| {
+        let session = open(&cx).await;
+        let waiting = cx.send_request(prompt(&session, "after a nap"));
+        for _ in 0..200 {
+            if !seen.asked("session/resume").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cx.send_notification(CancelNotification::new(session))?;
+        let answer = waiting.block_task().await?;
+        assert_eq!(answer.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        seen.asked("turn/start").len(),
+        1,
+        "must not send a retried turn/start after cancel during resume"
+    );
+
+    // B2 part 2: cancel while turn/start is in flight must interrupt the returned turnId at once.
+    let config = FakeConfig {
+        slow_turn_start: true,
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, seen| {
+        let session = open(&cx).await;
+        let waiting = cx.send_request(prompt(&session, "wait"));
+        for _ in 0..200 {
+            if !seen.asked("turn/start").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cx.send_notification(CancelNotification::new(session))?;
+        let answer = waiting.block_task().await?;
+        assert_eq!(answer.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+    assert!(
+        seen.asked("turn/interrupt")
+            .iter()
+            .any(|p| p["turnId"] == "late-ack-turn"),
+        "expected turn/interrupt for late-ack-turn, got {:?}",
+        seen.asked("turn/interrupt")
+    );
+}
+
+#[tokio::test]
+async fn slow_handler_does_not_block_cancel() {
+    // B3: a hung set_mode request must not block a cancel notification on the dispatch loop.
+    let config = FakeConfig {
+        hang_set_approval_mode: true,
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, seen| {
+        let session = open(&cx).await;
+        let waiting = cx.send_request(prompt(&session, "wait"));
+        seen.until_said("working").await;
+
+        // Fire a set_mode that hangs forever (15s timeout) without awaiting it.
+        let _hung = cx.send_request(SetSessionModeRequest::new(session.clone(), "allowAll"));
+        for _ in 0..200 {
+            if !seen.asked("session/setApprovalMode").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Cancel must still go through immediately while set_mode is blocked.
+        cx.send_notification(CancelNotification::new(session))?;
+        let answer = tokio::time::timeout(Duration::from_secs(2), waiting.block_task())
+            .await
+            .expect("cancel must not wait behind a slow handler")?;
+        assert_eq!(answer.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancel_immediately_after_prompt_is_never_lost() {
+    // B4: PromptRequest followed immediately by CancelNotification on the next frame.
+    with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let waiting = cx.send_request(prompt(&session, "wait"));
+        cx.send_notification(CancelNotification::new(session))?;
+        let answer = tokio::time::timeout(Duration::from_secs(2), waiting.block_task())
+            .await
+            .expect("immediate cancel must not be lost")?;
+        assert_eq!(answer.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_turn_start_admitted_late_is_interrupted_and_suppressed() {
+    // B5: If turn/start times out and Muse admits the turn late, the adapter
+    // interrupts it and suppresses both its output and any wake-turn marker.
+    let seen = with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let err = cx
+            .send_request(prompt(&session, "late-admit"))
+            .block_task()
+            .await
+            .expect_err("unanswered turn/start must time out");
+        assert!(
+            err.message.contains("turn/start") && err.message.contains("30s"),
+            "unexpected error: {}",
+            err.message
+        );
+        // Allow the spawned interrupt and late turn notifications to drain.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    })
+    .await;
+    assert!(
+        seen.texts().is_empty(),
+        "late-admitted turn must not stream text: {:?}",
+        seen.texts()
+    );
+    let wake_markers = seen
+        .updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|u| matches!(u, SessionUpdate::UsageUpdate(u) if u.meta.as_ref().is_some_and(|m| m.contains_key(bridge::TURN_META_KEY))))
+        .count();
+    assert_eq!(
+        wake_markers, 0,
+        "late-admitted turn must not emit a wake-turn marker"
+    );
+    let interrupts = seen.asked("turn/interrupt");
+    assert!(
+        interrupts.iter().any(|p| p["turnId"] == "late-turn"),
+        "must interrupt late-admitted turnId, got: {interrupts:?}"
+    );
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -1638,6 +1827,7 @@ async fn fake_muse(
     let mut lines = BufReader::new(read).lines();
     let mut running: Option<String> = None;
     let mut unloaded = false;
+    let mut late_admit_cmd: Option<(String, String)> = None;
     while let Ok(Some(line)) = lines.next_line().await {
         let message: Value = serde_json::from_str(&line).unwrap();
         let Some(method) = message["method"].as_str() else {
@@ -1730,6 +1920,9 @@ async fn fake_muse(
                 answer(&mut write, &id, json!({"session": sess, "viewCursor": ""})).await
             }
             "session/resume" => {
+                if config.slow_resume {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
                 if session == MISSING_SESSION_ID {
                     let error = json!({
                         "code": -32020,
@@ -1795,11 +1988,27 @@ async fn fake_muse(
                 .await;
             }
             "turn/start" => {
-                let turn = params["commandId"].as_str().unwrap().to_string();
+                let cmd = params["commandId"].as_str().unwrap().to_string();
                 let prompt_text = params["input"][0]["text"].as_str().unwrap_or_default();
-                let accepted = json!({"commandId": turn, "status": "accepted", "turnId": turn, "startedNewTurn": true, "disposition": "started"});
+                if prompt_text == "late-admit" {
+                    // Never answer turn/start so it times out; emit late turn/started once interrupted.
+                    late_admit_cmd = Some((session.clone(), cmd));
+                    continue;
+                }
+                if config.slow_turn_start {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                let turn = if config.slow_turn_start {
+                    "late-ack-turn".to_string()
+                } else {
+                    cmd.clone()
+                };
+                let accepted = json!({"commandId": cmd, "status": "accepted", "turnId": turn, "startedNewTurn": true, "disposition": "started"});
                 answer(&mut write, &id, accepted).await;
-                if prompt_text == "early-cancel" || prompt_text == "early-steer" {
+                if prompt_text == "early-cancel"
+                    || prompt_text == "early-steer"
+                    || prompt_text == "queued-behind-wake"
+                {
                     running = Some(turn);
                     continue;
                 }
@@ -1886,6 +2095,21 @@ async fn fake_muse(
                             &session,
                             &turn,
                             json!({"terminal": "completed"}),
+                        )
+                        .await;
+                    }
+                    "start-wake" => {
+                        complete(
+                            &mut write,
+                            &session,
+                            &turn,
+                            json!({"terminal": "completed"}),
+                        )
+                        .await;
+                        notify(
+                            &mut write,
+                            "turn/started",
+                            json!({"sessionId": session, "turnId": "wake-1", "commandId": "wake-1"}),
                         )
                         .await;
                     }
@@ -2057,10 +2281,36 @@ async fn fake_muse(
                     json!({"commandId": params["commandId"], "status": "accepted"}),
                 )
                 .await;
+                if let Some((late_session, late_cmd)) = late_admit_cmd.take() {
+                    notify(
+                        &mut write,
+                        "turn/started",
+                        json!({"sessionId": late_session, "commandId": late_cmd, "turnId": "late-turn"}),
+                    )
+                    .await;
+                    item(
+                        &mut write,
+                        &late_session,
+                        "item/completed",
+                        json!({"itemId": "m-late", "turnId": "late-turn", "kind": "agentMessage", "status": "completed", "text": "should not stream"}),
+                    )
+                    .await;
+                    complete(
+                        &mut write,
+                        &late_session,
+                        "late-turn",
+                        json!({"terminal": "completed"}),
+                    )
+                    .await;
+                    continue;
+                }
                 if config.ignore_interrupt {
                     continue;
                 }
-                if let Some(turn) = running.take() {
+                let requested = params["turnId"].as_str().unwrap_or_default();
+                if running.as_deref() == Some(requested)
+                    && let Some(turn) = running.take()
+                {
                     complete(
                         &mut write,
                         &session,
@@ -2106,6 +2356,9 @@ async fn fake_muse(
                 .await;
             }
             "session/setApprovalMode" => {
+                if config.hang_set_approval_mode {
+                    continue;
+                }
                 answer(
                     &mut write,
                     &id,

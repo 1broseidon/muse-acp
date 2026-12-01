@@ -125,9 +125,13 @@ pub async fn serve_with_options(
                 let bridge = bridge.clone();
                 move |request: AuthenticateRequest,
                       responder: Responder<AuthenticateResponse>,
-                      _cx| {
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    async move { responder.respond_with_result(bridge.authenticate(request).await) }
+                    async move {
+                        cx.spawn(async move {
+                            responder.respond_with_result(bridge.authenticate(request).await)
+                        })
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -135,9 +139,15 @@ pub async fn serve_with_options(
         .on_receive_request(
             {
                 let bridge = bridge.clone();
-                move |request: NewSessionRequest, responder: Responder<NewSessionResponse>, _cx| {
+                move |request: NewSessionRequest,
+                      responder: Responder<NewSessionResponse>,
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    async move { responder.respond_with_result(bridge.new_session(request).await) }
+                    async move {
+                        cx.spawn(async move {
+                            responder.respond_with_result(bridge.new_session(request).await)
+                        })
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -145,9 +155,17 @@ pub async fn serve_with_options(
         .on_receive_request(
             {
                 let bridge = bridge.clone();
-                move |request: LoadSessionRequest, responder: Responder<LoadSessionResponse>, cx: ConnectionTo<Client>| {
+                move |request: LoadSessionRequest,
+                      responder: Responder<LoadSessionResponse>,
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    async move { responder.respond_with_result(bridge.load_session(request, &cx).await) }
+                    async move {
+                        let replay_cx = cx.clone();
+                        cx.spawn(async move {
+                            responder
+                                .respond_with_result(bridge.load_session(request, &replay_cx).await)
+                        })
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -155,9 +173,15 @@ pub async fn serve_with_options(
         .on_receive_request(
             {
                 let bridge = bridge.clone();
-                move |request: ResumeSessionRequest, responder: Responder<ResumeSessionResponse>, _cx| {
+                move |request: ResumeSessionRequest,
+                      responder: Responder<ResumeSessionResponse>,
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    async move { responder.respond_with_result(bridge.resume_session(request).await) }
+                    async move {
+                        cx.spawn(async move {
+                            responder.respond_with_result(bridge.resume_session(request).await)
+                        })
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -167,9 +191,13 @@ pub async fn serve_with_options(
                 let bridge = bridge.clone();
                 move |request: ListSessionsRequest,
                       responder: Responder<ListSessionsResponse>,
-                      _cx| {
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    async move { responder.respond_with_result(bridge.list_sessions(request).await) }
+                    async move {
+                        cx.spawn(async move {
+                            responder.respond_with_result(bridge.list_sessions(request).await)
+                        })
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -177,12 +205,21 @@ pub async fn serve_with_options(
         .on_receive_request(
             {
                 let bridge = bridge.clone();
-                move |request: PromptRequest, responder: Responder<PromptResponse>, cx: ConnectionTo<Client>| {
+                move |request: PromptRequest,
+                      responder: Responder<PromptResponse>,
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    // A turn outlives this callback; answering it from a task
-                    // keeps the connection reading cancels and steering lines
-                    // while Muse works.
-                    async move { cx.spawn(async move { responder.respond_with_result(bridge.prompt(request).await) }) }
+                    // Register the waiter synchronously before spawning so a cancel
+                    // on the very next wire frame can never race ahead of it.
+                    let prepared = bridge.begin_prompt(request);
+                    async move {
+                        match prepared {
+                            Ok(prepared) => cx.spawn(async move {
+                                responder.respond_with_result(bridge.run_prompt(prepared).await)
+                            }),
+                            Err(error) => responder.respond_with_result(Err(error)),
+                        }
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -190,9 +227,15 @@ pub async fn serve_with_options(
         .on_receive_request(
             {
                 let bridge = bridge.clone();
-                move |request: SteerRequest, responder: Responder<SteerResponse>, _cx| {
+                move |request: SteerRequest,
+                      responder: Responder<SteerResponse>,
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    async move { responder.respond_with_result(bridge.steer(request).await) }
+                    async move {
+                        cx.spawn(async move {
+                            responder.respond_with_result(bridge.steer(request).await)
+                        })
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -200,9 +243,15 @@ pub async fn serve_with_options(
         .on_receive_request(
             {
                 let bridge = bridge.clone();
-                move |request: PlanUsageRequest, responder: Responder<PlanUsageResponse>, _cx| {
+                move |request: PlanUsageRequest,
+                      responder: Responder<PlanUsageResponse>,
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    async move { responder.respond_with_result(bridge.plan_usage(request).await) }
+                    async move {
+                        cx.spawn(async move {
+                            responder.respond_with_result(bridge.plan_usage(request).await)
+                        })
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -210,9 +259,15 @@ pub async fn serve_with_options(
         .on_receive_request(
             {
                 let bridge = bridge.clone();
-                move |request: SetSessionModeRequest, responder: Responder<SetSessionModeResponse>, _cx| {
+                move |request: SetSessionModeRequest,
+                      responder: Responder<SetSessionModeResponse>,
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    async move { responder.respond_with_result(bridge.set_mode(request).await) }
+                    async move {
+                        cx.spawn(async move {
+                            responder.respond_with_result(bridge.set_mode(request).await)
+                        })
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -220,9 +275,15 @@ pub async fn serve_with_options(
         .on_receive_request(
             {
                 let bridge = bridge.clone();
-                move |request: SetSessionConfigOptionRequest, responder: Responder<SetSessionConfigOptionResponse>, _cx| {
+                move |request: SetSessionConfigOptionRequest,
+                      responder: Responder<SetSessionConfigOptionResponse>,
+                      cx: ConnectionTo<Client>| {
                     let bridge = bridge.clone();
-                    async move { responder.respond_with_result(bridge.set_config(request).await) }
+                    async move {
+                        cx.spawn(async move {
+                            responder.respond_with_result(bridge.set_config(request).await)
+                        })
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -232,10 +293,10 @@ pub async fn serve_with_options(
                 let bridge = bridge.clone();
                 move |notification: CancelNotification, _cx| {
                     let bridge = bridge.clone();
-                    async move {
-                        bridge.cancel(&notification.session_id.0).await;
-                        Ok(())
-                    }
+                    // Resolve targets synchronously and spawn interrupt RPCs so
+                    // cancel never blocks the dispatch loop.
+                    bridge.cancel(&notification.session_id.0);
+                    async { Ok(()) }
                 }
             },
             agent_client_protocol::on_receive_notification!(),
@@ -394,6 +455,18 @@ struct Waiter {
     done: oneshot::Sender<Ended>,
     usage: Option<Usage>,
     order: u64,
+    submitted: bool,
+    cancelled: bool,
+}
+
+struct PreparedPrompt {
+    session_id: String,
+    command: String,
+    opening: Opening,
+    roots_pending: bool,
+    mode: String,
+    prompt: Vec<ContentBlock>,
+    ended: oneshot::Receiver<Ended>,
 }
 
 struct AdoptedSession {
@@ -1010,26 +1083,62 @@ impl Bridge {
         })
     }
 
-    async fn prompt(&self, request: PromptRequest) -> Result<PromptResponse, Error> {
+    /// Validates a prompt and registers its waiter synchronously before the
+    /// prompt task is spawned so a cancel on the next frame is never lost.
+    fn begin_prompt(&self, request: PromptRequest) -> Result<PreparedPrompt, Error> {
         let session_id = request.session_id.0.to_string();
-        let (opening, roots_pending, mode) = {
-            let mut sessions = lock(&self.sessions);
-            let session = sessions
-                .get_mut(&session_id)
-                .ok_or_else(|| unknown_session(&session_id))?;
-            (
-                session.opening.clone(),
-                std::mem::take(&mut session.roots_pending),
-                session.mode.clone(),
-            )
-        };
         if let Err(message) = translate::validate_images(&request.prompt) {
             return Err(Error::invalid_params().data(json!(message)));
         }
-        let input = translate::turn_input(&request.prompt, &opening.cwd);
-        let mut command = command_id();
+        let mut sessions = lock(&self.sessions);
+        let session = sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| unknown_session(&session_id))?;
+        let opening = session.opening.clone();
+        let roots_pending = session.roots_pending;
+        let mode = session.mode.clone();
+        let command = command_id();
         let (done, ended) = oneshot::channel();
-        self.wait_for(&session_id, &command, done);
+        let order = session.next_waiter_order;
+        session.next_waiter_order = order.wrapping_add(1);
+        session.waiting.insert(
+            command.clone(),
+            Waiter {
+                done,
+                usage: None,
+                order,
+                submitted: false,
+                cancelled: false,
+            },
+        );
+        Ok(PreparedPrompt {
+            session_id,
+            command,
+            opening,
+            roots_pending,
+            mode,
+            prompt: request.prompt,
+            ended,
+        })
+    }
+
+    async fn run_prompt(
+        self: &Arc<Self>,
+        prepared: PreparedPrompt,
+    ) -> Result<PromptResponse, Error> {
+        let PreparedPrompt {
+            session_id,
+            mut command,
+            opening,
+            roots_pending,
+            mode,
+            prompt,
+            ended,
+        } = prepared;
+        if !self.mark_submitted(&session_id, &command) {
+            return Ok(PromptResponse::new(StopReason::Cancelled));
+        }
+        let input = translate::turn_input(&prompt, &opening.cwd);
         let mut params = json!({
             "commandId": command,
             "sessionId": session_id,
@@ -1049,7 +1158,9 @@ impl Bridge {
         // the refused one from answering for it.
         if matches!(&started, Err(error) if error.kind() == Some("sessionNotLoaded")) {
             let retry = command_id();
-            self.rekey(&session_id, &command, &retry);
+            if !self.prepare_resume_retry(&session_id, &command, &retry) {
+                return Ok(PromptResponse::new(StopReason::Cancelled));
+            }
             command = retry;
             params["commandId"] = json!(command);
             params["workspaceRoots"] = json!(opening.roots);
@@ -1057,8 +1168,14 @@ impl Bridge {
                 .resume(&session_id, opening.config, false, Some(&mode))
                 .await
             {
-                self.forget_waiter(&session_id, &command);
+                let was_cancelled = self.forget_waiter(&session_id, &command);
+                if was_cancelled {
+                    return Ok(PromptResponse::new(StopReason::Cancelled));
+                }
                 return Err(error);
+            }
+            if !self.mark_submitted(&session_id, &command) {
+                return Ok(PromptResponse::new(StopReason::Cancelled));
             }
             started = self
                 .msp
@@ -1068,7 +1185,7 @@ impl Bridge {
         match started {
             Ok(result) => {
                 let turn = match result.get("turnId").and_then(Value::as_str) {
-                    Some(turn) => turn,
+                    Some(turn) => turn.to_string(),
                     None => {
                         self.warn_once(
                             "missing:turn/start.turnId",
@@ -1077,15 +1194,68 @@ impl Bridge {
                                 self.host_version()
                             ),
                         );
-                        &command
+                        command.clone()
                     }
                 };
-                if turn != command {
-                    self.rekey(&session_id, &command, turn);
+                let cancelled_in_flight = {
+                    let mut sessions = lock(&self.sessions);
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        session.roots_pending = false;
+                        if turn != command
+                            && let Some(waiter) = session.waiting.remove(&command)
+                        {
+                            session.unprompted.remove(&turn);
+                            session.waiting.insert(turn.clone(), waiter);
+                        }
+                        match session.waiting.get(&turn) {
+                            Some(waiter) => waiter.cancelled,
+                            None => {
+                                // Already abandoned by the 10s cancel timer while turn/start was in flight.
+                                session.abandoned.insert(turn.clone());
+                                true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if cancelled_in_flight {
+                    let bridge = self.clone();
+                    let sid = session_id.clone();
+                    let turn_to_stop = turn.clone();
+                    tokio::spawn(async move {
+                        bridge.interrupt_turn(&sid, &turn_to_stop).await;
+                    });
                 }
             }
             Err(error) => {
-                self.forget_waiter(&session_id, &command);
+                let timed_out = error.kind() == Some("timeout");
+                let was_cancelled = {
+                    let mut sessions = lock(&self.sessions);
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        let cancelled = session
+                            .waiting
+                            .remove(&command)
+                            .is_none_or(|waiter| waiter.cancelled);
+                        if timed_out {
+                            session.abandoned.insert(command.clone());
+                        }
+                        cancelled
+                    } else {
+                        false
+                    }
+                };
+                if timed_out {
+                    let bridge = self.clone();
+                    let sid = session_id.clone();
+                    let cmd = command.clone();
+                    tokio::spawn(async move {
+                        bridge.interrupt_turn(&sid, &cmd).await;
+                    });
+                }
+                if was_cancelled && !timed_out {
+                    return Ok(PromptResponse::new(StopReason::Cancelled));
+                }
                 return Err(refused(error));
             }
         }
@@ -1114,34 +1284,49 @@ impl Bridge {
         }
     }
 
-    fn wait_for(&self, session_id: &str, turn: &str, done: oneshot::Sender<Ended>) {
-        if let Some(session) = lock(&self.sessions).get_mut(session_id) {
-            let order = session.next_waiter_order;
-            session.next_waiter_order = order.wrapping_add(1);
-            session.waiting.insert(
-                turn.to_string(),
-                Waiter {
-                    done,
-                    usage: None,
-                    order,
-                },
-            );
+    fn mark_submitted(&self, session_id: &str, command: &str) -> bool {
+        let mut sessions = lock(&self.sessions);
+        let Some(session) = sessions.get_mut(session_id) else {
+            return false;
+        };
+        let Some(waiter) = session.waiting.get_mut(command) else {
+            return false;
+        };
+        if waiter.cancelled {
+            let waiter = session.waiting.remove(command).unwrap();
+            let _ = waiter.done.send(Ended::Cancelled);
+            return false;
         }
+        waiter.submitted = true;
+        true
     }
 
-    fn rekey(&self, session_id: &str, from: &str, to: &str) {
-        if let Some(session) = lock(&self.sessions).get_mut(session_id)
-            && let Some(waiter) = session.waiting.remove(from)
-        {
-            session.unprompted.remove(to);
-            session.waiting.insert(to.to_string(), waiter);
+    fn prepare_resume_retry(&self, session_id: &str, from: &str, to: &str) -> bool {
+        let mut sessions = lock(&self.sessions);
+        let Some(session) = sessions.get_mut(session_id) else {
+            return false;
+        };
+        let Some(mut waiter) = session.waiting.remove(from) else {
+            return false;
+        };
+        if waiter.cancelled {
+            let _ = waiter.done.send(Ended::Cancelled);
+            return false;
         }
+        waiter.submitted = false;
+        session.unprompted.remove(to);
+        session.waiting.insert(to.to_string(), waiter);
+        true
     }
 
-    fn forget_waiter(&self, session_id: &str, turn: &str) {
+    fn forget_waiter(&self, session_id: &str, turn: &str) -> bool {
         if let Some(session) = lock(&self.sessions).get_mut(session_id) {
-            session.waiting.remove(turn);
+            return session
+                .waiting
+                .remove(turn)
+                .is_none_or(|waiter| waiter.cancelled);
         }
+        false
     }
 
     /// Puts a line into the turn Muse is running. MSP names the turn it means
@@ -1228,37 +1413,68 @@ impl Bridge {
         }
     }
 
-    async fn cancel(self: &Arc<Self>, session_id: &str) {
-        let target = lock(&self.sessions).get(session_id).and_then(|session| {
-            session
-                .running
-                .clone()
-                .or_else(|| session.oldest_waiter_turn())
-        });
-        let Some(turn) = target else {
-            return;
-        };
-        let bridge = self.clone();
-        let sid = session_id.to_string();
-        let turn_for_timer = turn.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(TIMEOUT_CANCEL_CONFIRM).await;
-            let mut sessions = lock(&bridge.sessions);
-            let Some(session) = sessions.get_mut(&sid) else {
+    fn cancel(self: &Arc<Self>, session_id: &str) {
+        let mut to_interrupt: Vec<(String, u64)> = Vec::new();
+        {
+            let mut sessions = lock(&self.sessions);
+            let Some(session) = sessions.get_mut(session_id) else {
                 return;
             };
-            if let Some(waiter) = session.waiting.remove(&turn_for_timer) {
-                if session.running.as_deref() == Some(turn_for_timer.as_str()) {
-                    session.running = None;
+            let unsubmitted: Vec<String> = session
+                .waiting
+                .iter()
+                .filter(|(_, waiter)| !waiter.submitted)
+                .map(|(turn, _)| turn.clone())
+                .collect();
+            for turn in unsubmitted {
+                if let Some(waiter) = session.waiting.remove(&turn) {
+                    let _ = waiter.done.send(Ended::Cancelled);
                 }
-                session.abandoned.insert(turn_for_timer.clone());
-                let _ = waiter.done.send(Ended::Cancelled);
-                eprintln!(
-                    "muse-acp: muse serve did not confirm the stop of {turn_for_timer} within {}s",
-                    TIMEOUT_CANCEL_CONFIRM.as_secs()
-                );
             }
-        });
+            for (turn, waiter) in session.waiting.iter_mut() {
+                waiter.cancelled = true;
+                to_interrupt.push((turn.clone(), waiter.order));
+            }
+        }
+        for (turn, waiter_order) in to_interrupt {
+            let bridge = self.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(TIMEOUT_CANCEL_CONFIRM).await;
+                let mut sessions = lock(&bridge.sessions);
+                let Some(session) = sessions.get_mut(&sid) else {
+                    return;
+                };
+                // Look up by stable waiter order so rekeying commandId -> turnId
+                // never orphans the fallback timer.
+                let current_turn = session
+                    .waiting
+                    .iter()
+                    .find(|(_, waiter)| waiter.order == waiter_order)
+                    .map(|(key, _)| key.clone());
+                if let Some(turn_id) = current_turn
+                    && let Some(waiter) = session.waiting.remove(&turn_id)
+                {
+                    if session.running.as_deref() == Some(turn_id.as_str()) {
+                        session.running = None;
+                    }
+                    session.abandoned.insert(turn_id.clone());
+                    let _ = waiter.done.send(Ended::Cancelled);
+                    eprintln!(
+                        "muse-acp: muse serve did not confirm the stop of {turn_id} within {}s",
+                        TIMEOUT_CANCEL_CONFIRM.as_secs()
+                    );
+                }
+            });
+            let bridge = self.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                bridge.interrupt_turn(&sid, &turn).await;
+            });
+        }
+    }
+
+    async fn interrupt_turn(&self, session_id: &str, turn: &str) {
         let params = json!({
             "commandId": command_id(),
             "sessionId": session_id,
@@ -1636,11 +1852,24 @@ impl Bridge {
                 }
                 "turn/started" => {
                     let turn = text("turnId");
+                    let cmd = text("commandId");
                     session.running = turn.clone();
-                    if let Some(turn_id) = turn
-                        && !session.waiting.contains_key(&turn_id)
-                    {
-                        session.unprompted.insert(turn_id);
+                    if let Some(turn_id) = turn {
+                        let abandoned_by_cmd =
+                            cmd.as_deref().is_some_and(|c| session.abandoned.remove(c));
+                        if abandoned_by_cmd || session.abandoned.contains(&turn_id) {
+                            session.abandoned.insert(turn_id.clone());
+                            let bridge = self.clone();
+                            let sid = session_id.to_string();
+                            drop(sessions);
+                            tokio::spawn(async move {
+                                bridge.interrupt_turn(&sid, &turn_id).await;
+                            });
+                            return;
+                        }
+                        if !session.waiting.contains_key(&turn_id) {
+                            session.unprompted.insert(turn_id);
+                        }
                     }
                 }
                 "turn/completed" => {
