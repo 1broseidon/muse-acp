@@ -9,11 +9,11 @@
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AuthMethod, AuthenticateRequest, CancelNotification, ContentBlock, ErrorCode, ImageContent,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer, McpServerStdio,
-    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
-    StopReason, ToolCallStatus,
+    InitializeRequest, InitializeResponse, ListSessionsRequest, LoadSessionRequest, McpServer,
+    McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, ToolCallStatus,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{ByteStreams, Client, UntypedMessage};
@@ -23,6 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+const TEST_SESSION_ID: &str = "01950000-0000-7000-8000-000000000001";
+const STORED_SESSION_ID: &str = "01950000-0000-7000-8000-000000000002";
+const MISSING_SESSION_ID: &str = "01950000-0000-7000-8000-000000000099";
 
 /// What the client saw, and what the host was asked.
 #[derive(Clone, Default)]
@@ -87,6 +91,7 @@ struct FakeConfig {
     disable_sandbox: bool,
     account: Option<Arc<Mutex<Value>>>,
     empty_models: bool,
+    listed_sessions: Option<Value>,
 }
 
 impl Default for FakeConfig {
@@ -103,6 +108,7 @@ impl Default for FakeConfig {
             disable_sandbox: false,
             account: None,
             empty_models: false,
+            listed_sessions: None,
         }
     }
 }
@@ -403,6 +409,10 @@ async fn steering_reaches_the_running_turn_and_an_idle_one_asks_for_a_prompt() {
         seen.asked("turn/start")[0]["commandId"]
     );
     assert!(
+        steer.get("workspaceRoots").is_none(),
+        "turn/steer must never carry workspaceRoots: {steer}"
+    );
+    assert!(
         seen.texts()
             .contains(&("agent".to_string(), "steered: also this".to_string()))
     );
@@ -427,7 +437,7 @@ async fn an_unloaded_session_is_reopened_with_its_tools_and_folders() {
     })
     .await;
     let reopened = &seen.asked("session/resume")[0];
-    assert_eq!(reopened["sessionId"], "s-1");
+    assert_eq!(reopened["sessionId"], TEST_SESSION_ID);
     assert!(
         reopened["config"]["mcpServers"]["hotline"].is_object(),
         "{reopened}"
@@ -483,9 +493,12 @@ async fn a_failed_turn_carries_muses_reason() {
 async fn load_replays_the_stored_conversation_before_answering() {
     let seen = with_agent(async |cx, _| {
         initialize(&cx).await;
-        cx.send_request(LoadSessionRequest::new("stored", std::env::temp_dir()))
-            .block_task()
-            .await?;
+        cx.send_request(LoadSessionRequest::new(
+            STORED_SESSION_ID,
+            std::env::temp_dir(),
+        ))
+        .block_task()
+        .await?;
         Ok(())
     })
     .await;
@@ -1179,6 +1192,114 @@ async fn authenticate_checks_the_login() {
     .await;
 }
 
+#[tokio::test]
+async fn a_missing_session_is_not_found() {
+    with_agent(async |cx, _| {
+        initialize(&cx).await;
+        let err = cx
+            .send_request(ResumeSessionRequest::new(
+                MISSING_SESSION_ID,
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await
+            .expect_err("missing session must fail");
+        assert_eq!(err.code, ErrorCode::ResourceNotFound);
+        assert!(
+            err.message.contains(MISSING_SESSION_ID),
+            "got: {}",
+            err.message
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_malformed_session_id_never_reaches_muse() {
+    let seen = with_agent(async |cx, _| {
+        initialize(&cx).await;
+        let load_err = cx
+            .send_request(LoadSessionRequest::new(
+                "../etc/passwd",
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await
+            .expect_err("malformed load id must fail");
+        assert_eq!(load_err.code, ErrorCode::InvalidParams);
+
+        let resume_err = cx
+            .send_request(ResumeSessionRequest::new(
+                "not-a-uuid",
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await
+            .expect_err("malformed resume id must fail");
+        assert_eq!(resume_err.code, ErrorCode::InvalidParams);
+        Ok(())
+    })
+    .await;
+    assert!(
+        seen.asked("session/resume").is_empty(),
+        "malformed session ids must never reach Muse"
+    );
+}
+
+#[tokio::test]
+async fn list_shows_this_folders_sessions() {
+    let want = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let other = want.join("some-other-folder-that-does-not-match");
+    let long_prompt = "a".repeat(120);
+    let listed = json!({
+        "sessions": [
+            {
+                "sessionId": TEST_SESSION_ID,
+                "workspaceRoot": want.display().to_string(),
+                "title": "Fix bug",
+                "lastActivityAt": "2026-10-13T18:00:00Z"
+            },
+            {
+                "sessionId": STORED_SESSION_ID,
+                "workspaceRoot": want.display().to_string(),
+                "firstUserPrompt": long_prompt,
+                "lastActivityAt": "2026-10-12T12:00:00Z"
+            },
+            {
+                "sessionId": MISSING_SESSION_ID,
+                "workspaceRoot": other.display().to_string(),
+                "title": "Wrong folder"
+            }
+        ],
+        "nextCursor": "page-2"
+    });
+    let config = FakeConfig {
+        listed_sessions: Some(listed),
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        let init = initialize(&cx).await;
+        assert!(init.agent_capabilities.session_capabilities.list.is_some());
+        let resp = cx
+            .send_request(ListSessionsRequest::new().cwd(std::env::temp_dir()))
+            .block_task()
+            .await?;
+        assert_eq!(resp.next_cursor.as_deref(), Some("page-2"));
+        assert_eq!(resp.sessions.len(), 2);
+        assert_eq!(resp.sessions[0].session_id.0.as_ref(), TEST_SESSION_ID);
+        assert_eq!(resp.sessions[0].title.as_deref(), Some("Fix bug"));
+        assert_eq!(
+            resp.sessions[0].updated_at.as_deref(),
+            Some("2026-10-13T18:00:00Z")
+        );
+        assert_eq!(resp.sessions[1].session_id.0.as_ref(), STORED_SESSION_ID);
+        assert_eq!(resp.sessions[1].title.as_deref().map(str::len), Some(80));
+        Ok(())
+    })
+    .await;
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -1202,7 +1323,10 @@ async fn fake_muse(
             .unwrap()
             .push((method.to_string(), params.clone()));
         let id = message["id"].clone();
-        let session = params["sessionId"].as_str().unwrap_or("s-1").to_string();
+        let session = params["sessionId"]
+            .as_str()
+            .unwrap_or(TEST_SESSION_ID)
+            .to_string();
         match method {
             "initialize" => {
                 let name = params["clientInfo"]["name"].as_str().unwrap();
@@ -1234,7 +1358,7 @@ async fn fake_muse(
                 if config.silent_session_start {
                     continue;
                 }
-                let mut sess = session_object("s-1");
+                let mut sess = session_object(TEST_SESSION_ID);
                 if config.omit_session_id {
                     sess.as_object_mut().unwrap().remove("sessionId");
                 }
@@ -1257,6 +1381,19 @@ async fn fake_muse(
                 answer(&mut write, &id, json!({"session": sess, "viewCursor": ""})).await
             }
             "session/resume" => {
+                if session == MISSING_SESSION_ID {
+                    let error = json!({
+                        "code": -32020,
+                        "message": "session not found",
+                        "data": {"kind": "sessionNotFound"}
+                    });
+                    line_out(
+                        &mut write,
+                        json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                    )
+                    .await;
+                    continue;
+                }
                 let history = json!({"mode": "inline", "snapshot": null, "items": [
                     {"itemId": "u-1", "kind": "userMessage", "status": "completed", "text": "earlier question"},
                     {"itemId": "m-1", "kind": "agentMessage", "status": "completed", "text": "earlier answer"},
@@ -1264,6 +1401,13 @@ async fn fake_muse(
                 ]});
                 let result = json!({"session": session_object(&session), "history": history, "pendingRequests": [], "viewCursor": ""});
                 answer(&mut write, &id, result).await
+            }
+            "session/list" => {
+                let body = config
+                    .listed_sessions
+                    .clone()
+                    .unwrap_or_else(|| json!({"sessions": [], "nextCursor": null}));
+                answer(&mut write, &id, body).await;
             }
             "account/read" => {
                 if let Some(account) = &config.account {

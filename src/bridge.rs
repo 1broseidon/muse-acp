@@ -13,12 +13,13 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodTerminal, AuthenticateRequest, AuthenticateResponse,
     CancelNotification, ConfigOptionUpdate, ContentBlock, CurrentModeUpdate, Implementation,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    McpCapabilities, McpServer, NewSessionRequest, NewSessionResponse, PromptCapabilities,
-    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    ResumeSessionRequest, ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities,
-    SessionCapabilities, SessionConfigOption, SessionModeState, SessionNotification,
-    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
+    LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer, NewSessionRequest,
+    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
+    ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionCapabilities,
+    SessionConfigOption, SessionInfo, SessionListCapabilities, SessionModeState,
+    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     Usage, UsageUpdate,
 };
@@ -154,6 +155,18 @@ pub async fn serve_with_options(
                 move |request: ResumeSessionRequest, responder: Responder<ResumeSessionResponse>, _cx| {
                     let bridge = bridge.clone();
                     async move { responder.respond_with_result(bridge.resume_session(request).await) }
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                move |request: ListSessionsRequest,
+                      responder: Responder<ListSessionsResponse>,
+                      _cx| {
+                    let bridge = bridge.clone();
+                    async move { responder.respond_with_result(bridge.list_sessions(request).await) }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -582,6 +595,7 @@ impl Bridge {
                         .mcp_capabilities(McpCapabilities::new().http(true))
                         .session_capabilities(
                             SessionCapabilities::new()
+                                .list(SessionListCapabilities::new())
                                 .resume(SessionResumeCapabilities::new())
                                 .additional_directories(
                                     SessionAdditionalDirectoriesCapabilities::new(),
@@ -685,6 +699,7 @@ impl Bridge {
         request: LoadSessionRequest,
         cx: &ConnectionTo<Client>,
     ) -> Result<LoadSessionResponse, Error> {
+        validate_session_id(&request.session_id.0)?;
         let opening = self.opening(
             request.cwd,
             &request.additional_directories,
@@ -716,6 +731,7 @@ impl Bridge {
         &self,
         request: ResumeSessionRequest,
     ) -> Result<ResumeSessionResponse, Error> {
+        validate_session_id(&request.session_id.0)?;
         let opening = self.opening(
             request.cwd,
             &request.additional_directories,
@@ -759,7 +775,102 @@ impl Bridge {
         self.msp
             .request_within("session/resume", params, TIMEOUT_SESSION_OPEN)
             .await
-            .map_err(refused)
+            .map_err(|error| {
+                if matches!(error.kind(), Some("sessionNotFound" | "notFound"))
+                    || error.code == -32020
+                {
+                    Error::new(-32002, format!("Muse has no session {session_id}"))
+                } else {
+                    refused(error)
+                }
+            })
+    }
+
+    async fn list_sessions(
+        &self,
+        request: ListSessionsRequest,
+    ) -> Result<ListSessionsResponse, Error> {
+        let filter_cwd = request
+            .cwd
+            .as_deref()
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        let mut params = json!({});
+        if let Some(cursor) = request.cursor {
+            params["cursor"] = json!(cursor);
+        }
+        if let Some(cwd) = &filter_cwd {
+            params["workspaceRoot"] = json!(cwd.display().to_string());
+        }
+        let result = self
+            .msp
+            .request_within("session/list", params, TIMEOUT_QUERY)
+            .await
+            .map_err(refused)?;
+        let mut sessions = Vec::new();
+        for entry in result
+            .get("sessions")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let Some(session_id) = entry.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(root_str) = entry
+                .get("workspaceRoot")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let root = PathBuf::from(root_str);
+            if let Some(expected) = &filter_cwd {
+                let actual = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                if &actual != expected {
+                    continue;
+                }
+            }
+            let title = ["title", "name"]
+                .into_iter()
+                .find_map(|key| {
+                    entry
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    entry
+                        .get("firstUserPrompt")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|prompt| truncate_chars(prompt, 80))
+                });
+            let updated_at = entry
+                .get("lastActivityAt")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut info = SessionInfo::new(session_id.to_string(), root);
+            if let Some(title) = title {
+                info = info.title(title);
+            }
+            if let Some(updated_at) = updated_at {
+                info = info.updated_at(updated_at);
+            }
+            sessions.push(info);
+        }
+        let next_cursor = result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut resp = ListSessionsResponse::new(sessions);
+        if let Some(cursor) = next_cursor {
+            resp = resp.next_cursor(cursor);
+        }
+        Ok(resp)
     }
 
     /// Records a session Muse just opened and answers with its pickers.
@@ -1729,6 +1840,18 @@ fn no_plan_message(label: Option<&str>) -> String {
 
 fn refused(error: RpcError) -> Error {
     Error::new(-32603, error.to_string())
+}
+
+fn validate_session_id(session_id: &str) -> Result<(), Error> {
+    uuid::Uuid::parse_str(session_id).map(|_| ()).map_err(|_| {
+        Error::invalid_params().data(json!(format!("invalid session id `{session_id}`")))
+    })
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    head
 }
 
 fn unknown_session(session_id: &str) -> Error {
