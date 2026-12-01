@@ -404,3 +404,46 @@ async fn plan_usage_read_on_a_fresh_host_is_empty() {
         .expect("plan read test finished in time")
         .expect("plan read test succeeded");
 }
+
+#[tokio::test]
+async fn echo_mode_never_asks_for_a_login() {
+    if !require_muse() {
+        return;
+    }
+    let mut adapter = Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+        .args(["--", "--provider", "echo", "--no-session-log"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("muse-acp starts");
+    let stdin = adapter.stdin.take().unwrap();
+    let stdout = adapter.stdout.take().unwrap();
+
+    let conversation = Client.v1().connect_with(
+        ByteStreams::new(stdin.compat_write(), stdout.compat()),
+        async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await?;
+            let reply = cx
+                .send_request(PromptRequest::new(
+                    session.session_id,
+                    vec![ContentBlock::from("hello from echo")],
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(reply.stop_reason, StopReason::EndTurn);
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), conversation)
+        .await
+        .expect("echo login test finished in time")
+        .expect("echo mode succeeded without asking for login");
+}

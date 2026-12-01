@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// Environment variable that forces `Command::Login` regardless of CLI arguments.
+pub const LOGIN_ENV: &str = "MUSE_ACP_LOGIN";
+
 /// Usage text printed for `--help` and on CLI argument errors.
 pub const USAGE: &str = "\
 muse-acp: Muse Code over the Agent Client Protocol
@@ -78,7 +81,31 @@ pub enum Command {
 
 /// Parses command-line arguments (without argv[0]).
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+    let login_env = std::env::var_os(LOGIN_ENV).as_deref() == Some(std::ffi::OsStr::new("1"));
+    parse_with_login(args, login_env)
+}
+
+fn parse_with_login(
+    args: impl IntoIterator<Item = OsString>,
+    login_env: bool,
+) -> Result<Command, String> {
     let mut options = Options::default();
+    if login_env {
+        // Terminal auth runs with the configured launch argv plus `MUSE_ACP_LOGIN=1`;
+        // recover `--muse <path>` if present and ignore every serve flag or `--` tail.
+        let mut args = args.into_iter();
+        while let Some(raw) = args.next() {
+            if raw == "--" {
+                break;
+            }
+            if raw == "--muse"
+                && let Some(path) = args.next()
+            {
+                options.muse = PathBuf::from(path);
+            }
+        }
+        return Ok(Command::Login(options));
+    }
     let mut login = false;
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
@@ -203,13 +230,17 @@ async fn run_serve(options: Options) -> ExitCode {
 /// `muse login`, run in the terminal the client opened for it. The child
 /// inherits that terminal, so its browser code and prompts are the person's.
 fn run_login(muse: &Path) -> ExitCode {
+    println!("Starting `muse login`. Approve the code in your browser.");
     match std::process::Command::new(muse)
         .arg("login")
+        .env("MUSE_NO_AUTO_UPDATE", "1")
         .env_remove("META_API_KEY")
         .status()
     {
-        Ok(status) if status.success() => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::FAILURE,
+        Ok(status) => match status.code() {
+            Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            None => ExitCode::FAILURE,
+        },
         Err(error) => {
             eprintln!(
                 "muse-acp: could not run `{} login`: {error}",
@@ -225,7 +256,7 @@ mod tests {
     use super::*;
 
     fn parse_strs(args: &[&str]) -> Result<Command, String> {
-        parse(args.iter().map(OsString::from))
+        parse_with_login(args.iter().map(OsString::from), false)
     }
 
     #[test]
@@ -337,5 +368,59 @@ mod tests {
         assert!(parse_strs(&["-c", "noequals"]).is_err());
         assert!(parse_strs(&["-c", "=val"]).is_err());
         assert!(parse_strs(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn the_login_env_wins_over_serve_arguments() {
+        let cmd = parse_with_login(
+            [
+                "--muse",
+                "/opt/muse/bin/muse",
+                "-c",
+                "reasoning_effort=high",
+                "--",
+                "--provider",
+                "echo",
+                "login",
+            ]
+            .into_iter()
+            .map(OsString::from),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            cmd,
+            Command::Login(Options {
+                muse: PathBuf::from("/opt/muse/bin/muse"),
+                ..Options::default()
+            })
+        );
+
+        let even_unknown = parse_with_login(
+            ["--unknown-flag", "--help"].into_iter().map(OsString::from),
+            true,
+        )
+        .unwrap();
+        assert_eq!(even_unknown, Command::Login(Options::default()));
+    }
+
+    #[test]
+    fn auth_required_error_matches_hotlines_classifier() {
+        let err = bridge::auth_required_error();
+        let serialized = serde_json::to_string(&err).unwrap().to_lowercase();
+        const CLASSIFIER: &[&str] = &[
+            "auth_required",
+            "authentication required",
+            "authentication_failed",
+            "failed to authenticate",
+            "oauth session expired",
+            "not logged in",
+            "please run /login",
+            r#""code":-32000"#,
+        ];
+        assert!(
+            CLASSIFIER.iter().any(|needle| serialized.contains(needle)),
+            "serialized error `{serialized}` did not match Hotline's AgentAuth classifier"
+        );
     }
 }

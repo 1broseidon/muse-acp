@@ -117,11 +117,14 @@ pub async fn serve_with_options(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async |_: AuthenticateRequest, responder: Responder<AuthenticateResponse>, _cx| {
-                // Login happens in a terminal (`muse-acp login`), and Muse
-                // reads the stored credential itself; there is nothing to do
-                // here but say so.
-                responder.respond(AuthenticateResponse::new())
+            {
+                let bridge = bridge.clone();
+                move |request: AuthenticateRequest,
+                      responder: Responder<AuthenticateResponse>,
+                      _cx| {
+                    let bridge = bridge.clone();
+                    async move { responder.respond_with_result(bridge.authenticate(request).await) }
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -555,7 +558,11 @@ impl Bridge {
             .description(
                 "Runs `muse login`: approve the code it shows in your browser.".to_string(),
             )
-            .args(vec!["login".to_string()]);
+            .args(vec!["login".to_string()])
+            .env(HashMap::from([(
+                crate::LOGIN_ENV.to_string(),
+                "1".to_string(),
+            )]));
         let mut meta = serde_json::Map::new();
         meta.insert("steering".to_string(), json!({"supported": true}));
         let mut agent_meta = serde_json::Map::new();
@@ -589,6 +596,44 @@ impl Bridge {
                 )
                 .meta(meta),
         )
+    }
+
+    async fn authenticate(
+        &self,
+        request: AuthenticateRequest,
+    ) -> Result<AuthenticateResponse, Error> {
+        if request.method_id.0.as_ref() != LOGIN_METHOD {
+            return Err(Error::invalid_params().data(json!(format!(
+                "unknown authentication method `{}`",
+                request.method_id.0
+            ))));
+        }
+        if lock(&self.host).experimental_api
+            && let Some(account) = self.read_account().await
+            && account.is_logged_out()
+        {
+            return Err(auth_required_error());
+        }
+        Ok(AuthenticateResponse::new())
+    }
+
+    async fn read_account(&self) -> Option<AccountStatus> {
+        let result = self
+            .msp
+            .request_within("account/read", json!({}), TIMEOUT_QUERY)
+            .await
+            .ok()?;
+        let state = result.get("state").and_then(Value::as_str)?.to_string();
+        let credential_required = result.get("credentialRequired").and_then(Value::as_bool);
+        let label = result
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Some(AccountStatus {
+            state,
+            credential_required,
+            label,
+        })
     }
 
     /// Permission profile to pass to MSP on durable hosts. Ephemeral hosts
@@ -732,17 +777,32 @@ impl Bridge {
             .to_string();
         // The pickers are a convenience; a host that cannot list its models
         // still runs the conversation on its default.
-        let catalog = match self
+        let (catalog, model_list_ok) = match self
             .msp
             .request_within("model/list", json!({"sessionId": id}), TIMEOUT_QUERY)
             .await
         {
-            Ok(list) => translate::models(&list),
+            Ok(list) => (translate::models(&list), true),
             Err(error) => {
                 eprintln!("muse-acp: model/list failed: {error}");
-                Vec::new()
+                (Vec::new(), false)
             }
         };
+        let provider = session.get("providerId").and_then(Value::as_str);
+        if lock(&self.host).experimental_api
+            && provider != Some("echo")
+            && let Some(account) = self.read_account().await
+        {
+            if account.is_logged_out() {
+                return Err(auth_required_error());
+            }
+            if model_list_ok && catalog.is_empty() {
+                return Err(Error::new(
+                    -32603,
+                    no_plan_message(account.label.as_deref()),
+                ));
+            }
+        }
         let mode = session
             .pointer("/approvalMode/mode")
             .and_then(Value::as_str)
@@ -894,7 +954,16 @@ impl Bridge {
             Ok(Ended::Failed { kind, .. }) if kind == "stepLimit" => {
                 Ok(PromptResponse::new(StopReason::MaxTurnRequests))
             }
-            Ok(Ended::Failed { kind, message }) if kind == "authRequired" => {
+            Ok(Ended::Failed { kind, message }) if is_auth_failure(&kind, &message) => {
+                if lock(&self.host).experimental_api
+                    && let Some(account) = self.read_account().await
+                    && account.state != "loggedOut"
+                {
+                    return Err(Error::new(
+                        -32603,
+                        no_plan_message(account.label.as_deref()),
+                    ));
+                }
                 Err(Error::auth_required().data(json!(message)))
             }
             Ok(Ended::Failed { message, .. }) => Err(Error::new(-32603, message)),
@@ -1623,6 +1692,41 @@ fn send(cx: &ConnectionTo<Client>, session_id: &str, update: SessionUpdate) {
 
 /// An MSP refusal, as the ACP error a client shows. Muse's error kind is kept
 /// in the message, since it is the part a person can act on.
+struct AccountStatus {
+    state: String,
+    credential_required: Option<bool>,
+    label: Option<String>,
+}
+
+impl AccountStatus {
+    fn is_logged_out(&self) -> bool {
+        self.state == "loggedOut" && self.credential_required != Some(false)
+    }
+}
+
+/// The ACP `auth_required` error returned when Muse Code has no active sign-in.
+pub(crate) fn auth_required_error() -> Error {
+    Error::auth_required().data(json!("Muse Code is not signed in. Run `muse login`."))
+}
+
+fn is_auth_failure(kind: &str, message: &str) -> bool {
+    if kind == "authRequired" {
+        return true;
+    }
+    let lower = message.trim_start().to_ascii_lowercase();
+    lower.starts_with("not logged in") || lower.starts_with("missing meta credentials")
+}
+
+fn no_plan_message(label: Option<&str>) -> String {
+    let who = label
+        .filter(|value| !value.is_empty())
+        .map(|value| format!(" as {value}"))
+        .unwrap_or_default();
+    format!(
+        "Muse is signed in{who}, but Meta offers that account no Muse models: it has no active Muse plan. Check the account at dev.meta.ai, or sign in with another Meta account."
+    )
+}
+
 fn refused(error: RpcError) -> Error {
     Error::new(-32603, error.to_string())
 }

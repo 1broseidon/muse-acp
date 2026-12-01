@@ -8,11 +8,12 @@
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AuthMethod, CancelNotification, ContentBlock, ErrorCode, ImageContent, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, ToolCallStatus,
+    AuthMethod, AuthenticateRequest, CancelNotification, ContentBlock, ErrorCode, ImageContent,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer, McpServerStdio,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    StopReason, ToolCallStatus,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{ByteStreams, Client, UntypedMessage};
@@ -84,6 +85,8 @@ struct FakeConfig {
     ignore_interrupt: bool,
     null_model_id: bool,
     disable_sandbox: bool,
+    account: Option<Arc<Mutex<Value>>>,
+    empty_models: bool,
 }
 
 impl Default for FakeConfig {
@@ -98,6 +101,8 @@ impl Default for FakeConfig {
             ignore_interrupt: false,
             null_model_id: false,
             disable_sandbox: false,
+            account: None,
+            empty_models: false,
         }
     }
 }
@@ -222,6 +227,10 @@ async fn initialize_offers_terminal_login_steering_and_resume() {
             panic!("expected a terminal login, got {:?}", init.auth_methods);
         };
         assert_eq!(login.args, vec!["login"]);
+        assert_eq!(
+            login.env.get("MUSE_ACP_LOGIN").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(
             init.meta.as_ref().and_then(|meta| meta.get("steering")),
             Some(&json!({"supported": true}))
@@ -1037,6 +1046,139 @@ async fn a_plan_read_before_any_turn_says_not_observed_yet() {
     assert_eq!(seen.asked("usage/read").len(), 1);
 }
 
+#[tokio::test]
+async fn a_signed_out_muse_refuses_session_new_with_auth_required() {
+    let config = FakeConfig {
+        account: Some(Arc::new(Mutex::new(json!({
+            "state": "loggedOut",
+            "credentialRequired": true
+        })))),
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        initialize(&cx).await;
+        let err = cx
+            .send_request(NewSessionRequest::new(std::env::temp_dir()))
+            .block_task()
+            .await
+            .expect_err("signed-out host must fail session/new");
+        assert_eq!(err.code, ErrorCode::AuthRequired);
+        let text = format!("{} {:?}", err.message, err.data);
+        assert!(text.contains("muse login"), "unexpected error: {text}");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_not_logged_in_message_is_auth_required() {
+    with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let err = cx
+            .send_request(prompt(&session, "login-text"))
+            .block_task()
+            .await
+            .expect_err("not logged in text must fail as auth_required");
+        assert_eq!(err.code, ErrorCode::AuthRequired);
+        let data = err.data.as_ref().and_then(Value::as_str).unwrap_or("");
+        assert!(data.contains("Not logged in"), "got: {data}");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn signed_in_without_a_plan_is_not_a_sign_in_loop() {
+    let signed_in = Arc::new(Mutex::new(json!({
+        "state": "accountLogin",
+        "credentialRequired": true,
+        "label": "alice@meta"
+    })));
+    let config = FakeConfig {
+        account: Some(signed_in.clone()),
+        empty_models: true,
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        initialize(&cx).await;
+        let err = cx
+            .send_request(NewSessionRequest::new(std::env::temp_dir()))
+            .block_task()
+            .await
+            .expect_err("empty model list while signed in must fail");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(
+            err.message.contains("signed in as alice@meta")
+                && err.message.contains("no active Muse plan"),
+            "got: {}",
+            err.message
+        );
+        Ok(())
+    })
+    .await;
+
+    let config = FakeConfig {
+        account: Some(signed_in),
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        let session = open(&cx).await;
+        let err = cx
+            .send_request(prompt(&session, "login"))
+            .block_task()
+            .await
+            .expect_err("auth error while signed in must not loop login");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(
+            err.message.contains("no active Muse plan"),
+            "got: {}",
+            err.message
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn authenticate_checks_the_login() {
+    let account = Arc::new(Mutex::new(json!({
+        "state": "loggedOut",
+        "credentialRequired": true
+    })));
+    let config = FakeConfig {
+        account: Some(account.clone()),
+        ..FakeConfig::default()
+    };
+    with_agent_config(config, async |cx, _| {
+        initialize(&cx).await;
+        let bad = cx
+            .send_request(AuthenticateRequest::new("unknown-method"))
+            .block_task()
+            .await
+            .expect_err("unknown auth method must be rejected");
+        assert_eq!(bad.code, ErrorCode::InvalidParams);
+
+        let out = cx
+            .send_request(AuthenticateRequest::new(bridge::LOGIN_METHOD))
+            .block_task()
+            .await
+            .expect_err("logged-out host must fail authenticate");
+        assert_eq!(out.code, ErrorCode::AuthRequired);
+
+        *account.lock().unwrap() = json!({
+            "state": "accountLogin",
+            "credentialRequired": true,
+            "label": "alice@meta"
+        });
+        cx.send_request(AuthenticateRequest::new(bridge::LOGIN_METHOD))
+            .block_task()
+            .await
+            .expect("signed-in host succeeds authenticate");
+        Ok(())
+    })
+    .await;
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -1123,7 +1265,24 @@ async fn fake_muse(
                 let result = json!({"session": session_object(&session), "history": history, "pendingRequests": [], "viewCursor": ""});
                 answer(&mut write, &id, result).await
             }
+            "account/read" => {
+                if let Some(account) = &config.account {
+                    let body = account.lock().unwrap().clone();
+                    answer(&mut write, &id, body).await;
+                } else {
+                    let error = json!({"code": -32601, "message": "method not found"});
+                    line_out(
+                        &mut write,
+                        json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                    )
+                    .await;
+                }
+            }
             "model/list" => {
+                if config.empty_models {
+                    answer(&mut write, &id, json!({"providerId": "meta", "profileId": null, "source": "providerCatalog", "models": []})).await;
+                    continue;
+                }
                 let models = json!({"providerId": "meta", "profileId": null, "source": "providerCatalog", "models": [
                     {"modelId": "wonder", "displayLabel": "Wonder", "providerId": "meta", "isActive": true, "isDefault": true,
                      "variants": ["low", "high", "max"], "defaultReasoningEffort": "high"},
@@ -1206,6 +1365,16 @@ async fn fake_muse(
                     }
                     "login" => {
                         let error = json!({"kind": "authRequired", "message": "Run `muse login`.", "retryable": false});
+                        complete(
+                            &mut write,
+                            &session,
+                            &turn,
+                            json!({"terminal": "failed", "error": error}),
+                        )
+                        .await;
+                    }
+                    "login-text" => {
+                        let error = json!({"kind": "providerError", "message": "Not logged in. Run `muse login` first."});
                         complete(
                             &mut write,
                             &session,
