@@ -417,13 +417,21 @@ pub fn permission(params: &Value) -> (ToolCallUpdate, Vec<PermissionOption>) {
 /// abort.
 pub fn refusal(params: &Value) -> Option<String> {
     let choices = choices(params);
-    let by = |decision: &str| {
+    let by = |decision: &str, scope: Option<&str>| {
         choices
             .iter()
-            .find(|choice| str_field(choice, "decision") == Some(decision))
+            .find(|choice| {
+                str_field(choice, "decision") == Some(decision)
+                    && scope.is_none_or(|want| str_field(choice, "scope") == Some(want))
+            })
             .and_then(|choice| str_field(choice, "choiceId"))
     };
-    by("denied").or_else(|| by("abort")).map(str::to_string)
+    // Prefer a one-time denial so an unanswered prompt never writes a persistent rule.
+    by("denied", Some("once"))
+        .or_else(|| by("denied", None))
+        .or_else(|| by("abort", Some("once")))
+        .or_else(|| by("abort", None))
+        .map(str::to_string)
 }
 
 fn choices(params: &Value) -> &[Value] {
@@ -1386,5 +1394,24 @@ mod tests {
             call.raw_input.as_ref().and_then(|v| v["command"].as_str()),
             Some("cargo test -j 3")
         );
+    }
+
+    #[test]
+    fn refusal_prefers_scope_once_over_persistent_deny() {
+        let params = json!({
+            "availableChoices": [
+                {"choiceId": "deny-always", "decision": "denied", "scope": "persistent"},
+                {"choiceId": "deny-once", "decision": "denied", "scope": "once"},
+                {"choiceId": "abort-turn", "decision": "abort", "scope": "once"}
+            ]
+        });
+        assert_eq!(refusal(&params).as_deref(), Some("deny-once"));
+
+        let fallback = json!({
+            "availableChoices": [
+                {"choiceId": "deny-session", "decision": "denied", "scope": "session"}
+            ]
+        });
+        assert_eq!(refusal(&fallback).as_deref(), Some("deny-session"));
     }
 }

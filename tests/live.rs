@@ -6,7 +6,8 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     ContentBlock, InitializeRequest, ListSessionsRequest, NewSessionRequest, PromptRequest,
     SessionConfigKind, SessionConfigOptionCategory, SessionConfigSelectOptions,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    StopReason,
 };
 use agent_client_protocol::{ByteStreams, Client, UntypedMessage};
 use std::process::Stdio;
@@ -526,4 +527,136 @@ async fn muse_stderr_arrives_prefixed() {
         stderr.contains("muse serve: exit reason recorded"),
         "expected prefixed muse serve stderr line, got:\n{stderr}"
     );
+}
+
+#[tokio::test]
+async fn durable_echo_host_applies_ask_me_and_switches_modes() {
+    if !require_muse() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("muse-acp-durable-{}", std::process::id()));
+    let home = root.join("home");
+    let workspace = root.join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let mut adapter = Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+        .args(["--", "--provider", "echo"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("muse-acp starts on durable echo host");
+    let stdin = adapter.stdin.take().unwrap();
+    let stdout = adapter.stdout.take().unwrap();
+
+    let conversation = Client.v1().connect_with(
+        ByteStreams::new(stdin.compat_write(), stdout.compat()),
+        async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(&workspace))
+                .block_task()
+                .await?;
+            let meta = session
+                .meta
+                .as_ref()
+                .expect("durable host reports posture _meta");
+            assert_eq!(meta["muse"]["permissionProfile"], ":ask-me");
+            assert_eq!(meta["muse"]["approvalAxis"], "onRequest");
+            assert_eq!(
+                session.modes.as_ref().unwrap().current_mode_id.0.as_ref(),
+                "onRequest"
+            );
+
+            // Switch to allowAll and tighten back to promptUnmatched on a real durable host.
+            cx.send_request(SetSessionModeRequest::new(
+                session.session_id.clone(),
+                "allowAll",
+            ))
+            .block_task()
+            .await?;
+            cx.send_request(SetSessionModeRequest::new(
+                session.session_id.clone(),
+                "promptUnmatched",
+            ))
+            .block_task()
+            .await?;
+
+            let answer = cx
+                .send_request(PromptRequest::new(
+                    session.session_id,
+                    vec![ContentBlock::from("durable hello")],
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(answer.stop_reason, StopReason::EndTurn);
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), conversation)
+        .await
+        .expect("durable echo conversation finished in time")
+        .expect("durable echo conversation succeeded");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ephemeral_echo_host_reports_allow_all_and_refuses_tightening() {
+    if !require_muse() {
+        return;
+    }
+    let workspace = std::env::temp_dir().join(format!("muse-acp-ephemeral-{}", std::process::id()));
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let mut adapter = Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+        .args(["--", "--provider", "echo", "--no-session-log"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("muse-acp starts on ephemeral echo host");
+    let stdin = adapter.stdin.take().unwrap();
+    let stdout = adapter.stdout.take().unwrap();
+
+    let conversation = Client.v1().connect_with(
+        ByteStreams::new(stdin.compat_write(), stdout.compat()),
+        async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(&workspace))
+                .block_task()
+                .await?;
+            assert_eq!(
+                session.modes.as_ref().unwrap().current_mode_id.0.as_ref(),
+                "allowAll"
+            );
+            let err = cx
+                .send_request(SetSessionModeRequest::new(session.session_id, "onRequest"))
+                .block_task()
+                .await
+                .expect_err("ephemeral host must refuse tightening");
+            let detail = format!("{} {:?}", err.message, err.data);
+            assert!(
+                detail.to_lowercase().contains("ephemeral"),
+                "expected clear ephemeral refusal, got: {detail}"
+            );
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), conversation)
+        .await
+        .expect("ephemeral check finished in time")
+        .expect("ephemeral check succeeded");
+    let _ = std::fs::remove_dir_all(&workspace);
 }

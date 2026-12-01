@@ -92,6 +92,8 @@ struct FakeConfig {
     account: Option<Arc<Mutex<Value>>>,
     empty_models: bool,
     listed_sessions: Option<Value>,
+    ephemeral: bool,
+    set_profile_error: Option<(i64, String, String)>,
 }
 
 impl Default for FakeConfig {
@@ -109,6 +111,8 @@ impl Default for FakeConfig {
             account: None,
             empty_models: false,
             listed_sessions: None,
+            ephemeral: false,
+            set_profile_error: None,
         }
     }
 }
@@ -972,7 +976,7 @@ async fn ask_first_sends_the_ask_me_profile() {
             .await?;
         let meta = session.meta.expect("posture _meta present");
         assert_eq!(meta["muse"]["permissionProfile"], ":ask-me");
-        assert_eq!(meta["muse"]["approvalAxis"], "promptUnmatched");
+        assert_eq!(meta["muse"]["approvalAxis"], "onRequest");
 
         cx.send_request(SetSessionModeRequest::new(
             session.session_id.clone(),
@@ -1457,6 +1461,172 @@ async fn invalid_directories_are_refused() {
     );
 }
 
+#[tokio::test]
+async fn ephemeral_host_reports_allow_all_and_refuses_tightening() {
+    let config = FakeConfig {
+        ephemeral: true,
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, _| {
+        initialize(&cx).await;
+        let session = cx
+            .send_request(NewSessionRequest::new(std::env::temp_dir()))
+            .block_task()
+            .await?;
+        assert_eq!(
+            session.modes.as_ref().unwrap().current_mode_id.0.as_ref(),
+            "allowAll",
+            "ephemeral host with :unrestricted must report allowAll, never a stricter mode"
+        );
+        let err = cx
+            .send_request(SetSessionModeRequest::new(
+                session.session_id.clone(),
+                "onRequest",
+            ))
+            .block_task()
+            .await
+            .expect_err("tightening on an ephemeral host must be refused");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        let msg = format!("{} {:?}", err.message, err.data);
+        assert!(
+            msg.to_lowercase().contains("ephemeral"),
+            "refusal should explain why, got: {msg}"
+        );
+        // Staying in allowAll is still allowed.
+        cx.send_request(SetSessionModeRequest::new(session.session_id, "allowAll"))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    assert!(seen.asked("session/setPermissionProfile").is_empty());
+}
+
+#[tokio::test]
+async fn permission_profile_changed_retightens_or_reports_true_mode() {
+    // Case 1: profile widens to :unrestricted while mode is onRequest -> adapter re-tightens to :ask-me.
+    let seen = with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let answer = cx
+            .send_request(prompt(&session, "widen-profile"))
+            .block_task()
+            .await?;
+        assert_eq!(answer.stop_reason, StopReason::EndTurn);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    })
+    .await;
+    let prof_sets = seen.asked("session/setPermissionProfile");
+    assert_eq!(prof_sets.len(), 1, "must re-tighten after profile widened");
+    assert_eq!(prof_sets[0]["profileId"], ":ask-me");
+    let mode_updates: Vec<_> = seen
+        .updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|u| match u {
+            SessionUpdate::CurrentModeUpdate(m) => Some(m.current_mode_id.0.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        mode_updates.is_empty(),
+        "re-tightening succeeded so mode should not fall back to allowAll: {mode_updates:?}"
+    );
+
+    // Case 2: re-tightening fails -> client is notified of true mode allowAll.
+    let config = FakeConfig {
+        set_profile_error: Some((
+            -32603,
+            "policyDenied".to_string(),
+            "locked by policy".to_string(),
+        )),
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, _| {
+        let session = open(&cx).await;
+        cx.send_request(prompt(&session, "widen-profile"))
+            .block_task()
+            .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(())
+    })
+    .await;
+    let mode_updates: Vec<_> = seen
+        .updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|u| match u {
+            SessionUpdate::CurrentModeUpdate(m) => Some(m.current_mode_id.0.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        mode_updates.iter().any(|m| m == "allowAll"),
+        "failed re-tighten must notify client of allowAll, got {mode_updates:?}"
+    );
+}
+
+#[tokio::test]
+async fn tightening_away_from_allow_all_fails_without_changing_mode_or_approval() {
+    // Case 1: host declines experimentalApi -> tightening from allowAll must fail.
+    let config = FakeConfig {
+        experimental_api: false,
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, _| {
+        let session = open(&cx).await;
+        cx.send_request(SetSessionModeRequest::new(session.clone(), "allowAll"))
+            .block_task()
+            .await?;
+        let err = cx
+            .send_request(SetSessionModeRequest::new(session, "onRequest"))
+            .block_task()
+            .await
+            .expect_err("tightening without experimentalApi must fail");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        seen.asked("session/setApprovalMode").len(),
+        1,
+        "setApprovalMode must not be sent when tightening fails"
+    );
+
+    // Case 2: setPermissionProfile returns methodNotFound -> tightening must fail before setApprovalMode.
+    let config = FakeConfig {
+        set_profile_error: Some((
+            -32601,
+            "methodNotFound".to_string(),
+            "not found".to_string(),
+        )),
+        ..FakeConfig::default()
+    };
+    let seen = with_agent_config(config, async |cx, _| {
+        let session = open(&cx).await;
+        cx.send_request(SetSessionModeRequest::new(session.clone(), "allowAll"))
+            .block_task()
+            .await?;
+        let err = cx
+            .send_request(SetSessionModeRequest::new(session, "promptUnmatched"))
+            .block_task()
+            .await
+            .expect_err("methodNotFound on setPermissionProfile must fail tightening");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        Ok(())
+    })
+    .await;
+    let approval_calls = seen.asked("session/setApprovalMode");
+    assert_eq!(
+        approval_calls.len(),
+        1,
+        "only the allowAll call should have reached setApprovalMode; tightening must set profile first"
+    );
+    assert_eq!(approval_calls[0]["mode"], "allowAll");
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -1506,7 +1676,7 @@ async fn fake_muse(
                         },
                         "grantedCapabilities": ["sessionMcp"],
                         "experimentalApi": config.experimental_api,
-                        "sessionDurability": "durable",
+                        "sessionDurability": if config.ephemeral { "ephemeral" } else { "durable" },
                     }),
                 )
                 .await
@@ -1522,11 +1692,33 @@ async fn fake_muse(
                 if config.null_model_id {
                     sess["modelId"] = Value::Null;
                 }
-                if let Some(profile) = params.get("permissionProfile").and_then(Value::as_str) {
+                if config.ephemeral {
+                    if params.get("permissionProfile").is_some() {
+                        let error = json!({
+                            "code": -32602,
+                            "message": "ephemeral host cannot take permissionProfile",
+                            "data": {"kind": "permission_profile_ephemeral_fixed"}
+                        });
+                        line_out(
+                            &mut write,
+                            json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                        )
+                        .await;
+                        continue;
+                    }
+                    sess["permissionState"] = json!({
+                        "profileId": ":unrestricted",
+                        "reviewerAttached": false,
+                        "reviewerAuthority": "none",
+                        "axes": {"filesystem": "workspaceWrite", "network": "disabled", "approval": "allowAll", "reviewer": "none"}
+                    });
+                } else if let Some(profile) =
+                    params.get("permissionProfile").and_then(Value::as_str)
+                {
                     let axis = if profile == ":unrestricted" {
                         "allowAll"
                     } else {
-                        "promptUnmatched"
+                        "onRequest"
                     };
                     sess["permissionState"] = json!({
                         "profileId": profile,
@@ -1671,6 +1863,29 @@ async fn fake_muse(
                             &session,
                             &turn,
                             json!({"terminal": "failed", "error": error}),
+                        )
+                        .await;
+                    }
+                    "widen-profile" => {
+                        notify(
+                            &mut write,
+                            "session/permissionProfileChanged",
+                            json!({
+                                "sessionId": session,
+                                "profileId": ":unrestricted",
+                                "source": "livePicker",
+                                "commandId": null,
+                                "clientName": null,
+                                "sourceRange": {"from": 1, "to": 1},
+                                "viewCursor": "2"
+                            }),
+                        )
+                        .await;
+                        complete(
+                            &mut write,
+                            &session,
+                            &turn,
+                            json!({"terminal": "completed"}),
                         )
                         .await;
                     }
@@ -1899,11 +2114,24 @@ async fn fake_muse(
                 .await
             }
             "session/setPermissionProfile" => {
+                if let Some((code, kind, msg)) = &config.set_profile_error {
+                    let error = json!({
+                        "code": code,
+                        "message": msg,
+                        "data": {"kind": kind}
+                    });
+                    line_out(
+                        &mut write,
+                        json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                    )
+                    .await;
+                    continue;
+                }
                 let profile = params["profileId"].as_str().unwrap_or(":ask-me");
                 let axis = if profile == ":unrestricted" {
                     "allowAll"
                 } else {
-                    "promptUnmatched"
+                    "onRequest"
                 };
                 answer(
                     &mut write,

@@ -62,7 +62,6 @@ const IGNORED_NOTIFICATIONS: &[&str] = &[
     "approval/reviewing",
     "userInput/requested",
     "userInput/settled",
-    "session/permissionProfileChanged",
     "session/listChanged",
     "account/changed",
 ];
@@ -402,6 +401,11 @@ struct AdoptedSession {
     modes: SessionModeState,
     options: Vec<SessionConfigOption>,
     meta: Option<serde_json::Map<String, Value>>,
+}
+
+fn posture_is_allow_all(permission_profile: Option<&str>, approval_axis: Option<&str>) -> bool {
+    approval_axis == Some("allowAll")
+        || (approval_axis.is_none() && permission_profile == Some(":unrestricted"))
 }
 
 fn posture_meta(
@@ -925,11 +929,6 @@ impl Bridge {
                 ));
             }
         }
-        let mode = session
-            .pointer("/approvalMode/mode")
-            .and_then(Value::as_str)
-            .unwrap_or("onRequest")
-            .to_string();
         let permission_profile = session
             .pointer("/permissionState/profileId")
             .and_then(Value::as_str)
@@ -938,6 +937,15 @@ impl Bridge {
             .pointer("/permissionState/axes/approval")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let mut mode = session
+            .pointer("/approvalMode/mode")
+            .and_then(Value::as_str)
+            .unwrap_or("onRequest")
+            .to_string();
+        // Never report a stricter approval mode than the host's effective posture.
+        if posture_is_allow_all(permission_profile.as_deref(), approval_axis.as_deref()) {
+            mode = "allowAll".to_string();
+        }
         let meta = posture_meta(permission_profile.as_deref(), approval_axis.as_deref());
         let model = session
             .get("modelId")
@@ -1271,18 +1279,93 @@ impl Bridge {
     ) -> Result<SetSessionModeResponse, Error> {
         let session_id = request.session_id.0.to_string();
         let mode = request.mode_id.0.to_string();
+        let (current_mode, current_profile, current_axis) = {
+            let sessions = lock(&self.sessions);
+            let session = sessions
+                .get(&session_id)
+                .ok_or_else(|| unknown_session(&session_id))?;
+            (
+                session.mode.clone(),
+                session.permission_profile.clone(),
+                session.approval_axis.clone(),
+            )
+        };
+        let (ephemeral, experimental_api) = {
+            let host = lock(&self.host);
+            (host.ephemeral, host.experimental_api)
+        };
+        let wants_strict = mode != "allowAll";
+        if ephemeral && wants_strict {
+            return Err(Error::invalid_params().data(json!(
+                "This muse serve host is ephemeral (--no-session-log), so permissions are locked to Allow all and cannot be tightened."
+            )));
+        }
+        let currently_allow_all = current_mode == "allowAll"
+            || posture_is_allow_all(current_profile.as_deref(), current_axis.as_deref());
+        let target_profile = self.desired_permission_profile(Some(&mode));
+        let needs_profile_tighten = wants_strict
+            && (currently_allow_all
+                || (target_profile.is_some() && current_profile.as_deref() != target_profile));
+
+        // When tightening, apply the stricter permission profile first so a
+        // failure or timeout never leaves the host permissive while claiming otherwise.
+        if needs_profile_tighten {
+            let profile = target_profile.unwrap_or(":ask-me");
+            if !experimental_api {
+                if currently_allow_all {
+                    return Err(Error::new(
+                        -32603,
+                        "muse serve declined experimentalApi, so permissions cannot be tightened away from Allow all",
+                    ));
+                }
+            } else {
+                let profile_params = json!({
+                    "commandId": command_id(),
+                    "sessionId": session_id,
+                    "profileId": profile,
+                });
+                let result = self
+                    .msp
+                    .request_within(
+                        "session/setPermissionProfile",
+                        profile_params,
+                        TIMEOUT_SETTING,
+                    )
+                    .await
+                    .map_err(refused)?;
+                let new_profile = result
+                    .pointer("/permissionState/profileId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| Some(profile.to_string()));
+                let new_axis = result
+                    .pointer("/permissionState/axes/approval")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if posture_is_allow_all(new_profile.as_deref(), new_axis.as_deref()) {
+                    return Err(Error::new(
+                        -32603,
+                        "muse serve kept Allow all posture after session/setPermissionProfile",
+                    ));
+                }
+                if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
+                    session.permission_profile = new_profile;
+                    session.approval_axis = new_axis;
+                }
+            }
+        }
+
         let params = json!({"commandId": command_id(), "sessionId": session_id, "mode": mode});
         self.msp
             .request_within("session/setApprovalMode", params, TIMEOUT_SETTING)
             .await
             .map_err(refused)?;
-        let current_profile = lock(&self.sessions)
-            .get(&session_id)
-            .and_then(|s| s.permission_profile.clone());
-        let target_profile = self.desired_permission_profile(Some(&mode));
-        if let Some(profile) = target_profile
+
+        // Loosening to Allow all with --disable-sandbox also switches the profile.
+        if !wants_strict
+            && let Some(profile) = target_profile
             && current_profile.as_deref() != Some(profile)
-            && lock(&self.host).experimental_api
+            && experimental_api
         {
             let profile_params = json!({
                 "commandId": command_id(),
@@ -1323,6 +1406,7 @@ impl Bridge {
                 Err(error) => return Err(refused(error)),
             }
         }
+
         if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
             session.mode = mode;
         }
@@ -1635,7 +1719,13 @@ impl Bridge {
                     )));
                 }
                 "session/approvalModeChanged" => {
-                    if let Some(mode) = text("mode") {
+                    if let Some(mut mode) = text("mode") {
+                        if posture_is_allow_all(
+                            session.permission_profile.as_deref(),
+                            session.approval_axis.as_deref(),
+                        ) {
+                            mode = "allowAll".to_string();
+                        }
                         session.mode = mode.clone();
                         updates.push(SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
                             mode,
@@ -1643,17 +1733,112 @@ impl Bridge {
                     }
                 }
                 "session/permissionProfileChanged" => {
-                    if let Some(profile) = params
-                        .pointer("/permissionState/profileId")
+                    let profile = params
+                        .get("profileId")
+                        .or_else(|| params.pointer("/permissionState/profileId"))
                         .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if params.get("profileId").is_some()
+                        || params.pointer("/permissionState/profileId").is_some()
                     {
-                        session.permission_profile = Some(profile.to_string());
+                        session.permission_profile = profile.clone();
                     }
-                    if let Some(axis) = params
-                        .pointer("/permissionState/axes/approval")
+                    let explicit_axis = params
+                        .pointer("/axes/approval")
+                        .or_else(|| params.pointer("/permissionState/axes/approval"))
                         .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let inferred_axis =
+                        explicit_axis.or_else(|| match session.permission_profile.as_deref() {
+                            Some(":unrestricted") => Some("allowAll".to_string()),
+                            Some(":ask-me" | ":read-only") => Some("onRequest".to_string()),
+                            _ => None,
+                        });
+                    if inferred_axis.is_some() {
+                        session.approval_axis = inferred_axis;
+                    }
+                    if posture_is_allow_all(
+                        session.permission_profile.as_deref(),
+                        session.approval_axis.as_deref(),
+                    ) && session.mode != "allowAll"
                     {
-                        session.approval_axis = Some(axis.to_string());
+                        let (ephemeral, experimental_api) = {
+                            let host = lock(&self.host);
+                            (host.ephemeral, host.experimental_api)
+                        };
+                        if ephemeral || !experimental_api {
+                            session.mode = "allowAll".to_string();
+                            updates.push(SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
+                                "allowAll",
+                            )));
+                        } else {
+                            let bridge = self.clone();
+                            let cx = cx.clone();
+                            let sid = session_id.to_string();
+                            drop(sessions);
+                            tokio::spawn(async move {
+                                let profile_params = json!({
+                                    "commandId": command_id(),
+                                    "sessionId": sid,
+                                    "profileId": ":ask-me",
+                                });
+                                let tightened = match bridge
+                                    .msp
+                                    .request_within(
+                                        "session/setPermissionProfile",
+                                        profile_params,
+                                        TIMEOUT_SETTING,
+                                    )
+                                    .await
+                                {
+                                    Ok(result) => {
+                                        let new_profile = result
+                                            .pointer("/permissionState/profileId")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string)
+                                            .or_else(|| Some(":ask-me".to_string()));
+                                        let new_axis = result
+                                            .pointer("/permissionState/axes/approval")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string);
+                                        let still_open = posture_is_allow_all(
+                                            new_profile.as_deref(),
+                                            new_axis.as_deref(),
+                                        );
+                                        if let Some(session) = lock(&bridge.sessions).get_mut(&sid)
+                                        {
+                                            session.permission_profile = new_profile;
+                                            session.approval_axis = new_axis;
+                                        }
+                                        !still_open
+                                    }
+                                    Err(_) => false,
+                                };
+                                if !tightened {
+                                    let notify_client = {
+                                        let mut sessions = lock(&bridge.sessions);
+                                        if let Some(session) = sessions.get_mut(&sid)
+                                            && session.mode != "allowAll"
+                                        {
+                                            session.mode = "allowAll".to_string();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if notify_client {
+                                        send(
+                                            &cx,
+                                            &sid,
+                                            SessionUpdate::CurrentModeUpdate(
+                                                CurrentModeUpdate::new("allowAll"),
+                                            ),
+                                        );
+                                    }
+                                }
+                            });
+                            return;
+                        }
                     }
                 }
                 "approval/updated" => {
