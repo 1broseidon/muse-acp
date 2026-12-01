@@ -8,11 +8,12 @@
 //! transcript remembers what it has already sent per item, so each byte the
 //! person reads goes out once whether it arrived as a delta or a revision.
 
-use agent_client_protocol::schema::v1::{
-    ContentBlock, ContentChunk, MessageId, PermissionOption, PermissionOptionKind, Plan, PlanEntry,
-    PlanEntryPriority, PlanEntryStatus, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOption, SessionMode, SessionModeState, SessionUpdate, ToolCall,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, Usage,
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ContentChunk, Diff, MessageId, PermissionOption, PermissionOptionKind, Plan,
+    PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionMode, SessionModeState,
+    SessionUpdate, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -22,6 +23,10 @@ use std::path::Path;
 pub const MODEL_CONFIG: &str = "model";
 /// The config option id of the reasoning effort picker.
 pub const EFFORT_CONFIG: &str = "effort";
+/// Value representing Muse's own default reasoning effort for the active model.
+pub const DEFAULT_EFFORT: &str = "default";
+/// Reasoning effort tiers offered when Muse reports `variants: "unknown"` or none.
+pub const FALLBACK_TIERS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Item kinds that are Muse's own machinery rather than conversation: the
 /// reminder children that check a turn's work, hooks, compaction, and side
@@ -49,9 +54,41 @@ struct Sent {
     fields: HashMap<String, String>,
     tool_announced: bool,
     tool_settled: bool,
+    background: bool,
 }
 
 impl Transcript {
+    /// Drops tracked streaming state for one item after its turn completes.
+    pub fn forget(&mut self, item_id: &str) {
+        self.items.remove(item_id);
+    }
+
+    /// True while a tool call has been announced (or marked background) and
+    /// has not yet reached a terminal status, so `turn/completed` keeps its
+    /// record until a late `item/completed` settles it.
+    pub fn is_open_tool(&self, item_id: &str) -> bool {
+        self.items
+            .get(item_id)
+            .is_some_and(|sent| (sent.tool_announced || sent.background) && !sent.tool_settled)
+    }
+
+    /// True once a tracked tool call has settled into a terminal status.
+    pub fn is_settled_tool(&self, item_id: &str) -> bool {
+        self.items
+            .get(item_id)
+            .is_some_and(|sent| sent.tool_settled)
+    }
+
+    /// Drops all tracked item state when a session is unloaded.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_items(&self) -> usize {
+        self.items.len()
+    }
+
     /// An item at some revision (`item/started`, `item/updated` or
     /// `item/completed`, which all carry the full object).
     pub fn item(&mut self, item: &Value) -> Vec<SessionUpdate> {
@@ -61,6 +98,11 @@ impl Transcript {
         let kind = str_field(item, "kind").unwrap_or_default();
         let sent = self.items.entry(id.to_string()).or_default();
         sent.kind = kind.to_string();
+        if item.get("background").and_then(Value::as_bool) == Some(true)
+            || item.get("backgroundStatus").is_some()
+        {
+            sent.background = true;
+        }
         match kind {
             "agentMessage" | "reasoning" => streamed_fields(item)
                 .into_iter()
@@ -163,28 +205,39 @@ fn tool_updates(sent: &mut Sent, id: &str, item: &Value) -> Vec<SessionUpdate> {
     }
     let status = tool_status(item);
     let settled = status != ToolCallStatus::InProgress;
+    let raw_input = parse_tool_args(item);
+    let locations = tool_locations(raw_input.as_ref());
     let content = if settled {
-        tool_content(item)
+        tool_content(item, raw_input.as_ref())
     } else {
-        Vec::new()
+        tool_diff(item, raw_input.as_ref())
+            .map(|diff| vec![diff])
+            .unwrap_or_default()
     };
     let mut updates = Vec::new();
     if !sent.tool_announced {
         sent.tool_announced = true;
-        let call = ToolCall::new(id.to_string(), tool_title(item))
+        let mut call = ToolCall::new(id.to_string(), tool_title(item))
             .kind(tool_kind(item))
             .status(status)
-            .content(content.clone())
-            .raw_input(str_field(item, "args").and_then(|args| serde_json::from_str(args).ok()));
+            .content(content)
+            .raw_input(raw_input);
+        if !locations.is_empty() {
+            call = call.locations(locations);
+        }
         updates.push(SessionUpdate::ToolCall(call));
         sent.tool_settled = settled;
         return updates;
     }
     if settled {
         sent.tool_settled = true;
+        let mut fields = ToolCallUpdateFields::new().status(status).content(content);
+        if !locations.is_empty() {
+            fields = fields.locations(locations);
+        }
         updates.push(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
             id.to_string(),
-            ToolCallUpdateFields::new().status(status).content(content),
+            fields,
         )));
     }
     updates
@@ -199,14 +252,92 @@ fn tool_status(item: &Value) -> ToolCallStatus {
     }
 }
 
-fn tool_content(item: &Value) -> Vec<ToolCallContent> {
+fn parse_tool_args(item: &Value) -> Option<Value> {
+    let mut parsed: Value =
+        str_field(item, "args").and_then(|args| serde_json::from_str(args).ok())?;
+    if let Value::Object(ref mut obj) = parsed
+        && let Some(parts) = obj.get("command").and_then(Value::as_array)
+    {
+        let joined: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+        if !joined.is_empty() {
+            obj.insert("command".to_string(), json!(joined.join(" ")));
+        }
+    }
+    Some(parsed)
+}
+
+fn tool_path(args: Option<&Value>) -> Option<&str> {
+    let args = args?;
+    ["path", "file_path", "filePath"]
+        .into_iter()
+        .find_map(|key| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn tool_locations(args: Option<&Value>) -> Vec<ToolCallLocation> {
+    tool_path(args)
+        .map(|path| vec![ToolCallLocation::new(path)])
+        .unwrap_or_default()
+}
+
+fn tool_diff(item: &Value, args: Option<&Value>) -> Option<ToolCallContent> {
+    let tool = str_field(item, "tool")?.to_ascii_lowercase();
+    let args = args?;
+    let path = tool_path(Some(args))?;
+    enum DiffShape {
+        Edit,
+        Write,
+    }
+    const DIFF_TOOLS: &[(&str, DiffShape)] = &[
+        ("str_replace", DiffShape::Edit),
+        ("edit_file", DiffShape::Edit),
+        ("edit", DiffShape::Edit),
+        ("write_file", DiffShape::Write),
+        ("create_file", DiffShape::Write),
+        ("write", DiffShape::Write),
+    ];
+    let shape = DIFF_TOOLS
+        .iter()
+        .find_map(|(name, shape)| (*name == tool).then_some(shape))?;
+    match shape {
+        DiffShape::Edit => {
+            let new_text = ["new_string", "newText", "new_text"]
+                .into_iter()
+                .find_map(|key| args.get(key).and_then(Value::as_str))?;
+            let old_text = ["old_string", "oldText", "old_text"]
+                .into_iter()
+                .find_map(|key| args.get(key).and_then(Value::as_str))
+                .map(str::to_string);
+            Some(ToolCallContent::Diff(
+                Diff::new(path, new_text).old_text(old_text),
+            ))
+        }
+        DiffShape::Write => {
+            let new_text = ["content", "new_text", "newText"]
+                .into_iter()
+                .find_map(|key| args.get(key).and_then(Value::as_str))?;
+            Some(ToolCallContent::Diff(Diff::new(path, new_text)))
+        }
+    }
+}
+
+fn tool_content(item: &Value, args: Option<&Value>) -> Vec<ToolCallContent> {
+    let mut out = Vec::new();
+    if let Some(diff) = tool_diff(item, args) {
+        out.push(diff);
+    }
     let text = str_field(item, "visibleOutput")
         .or_else(|| item.pointer("/result/summary").and_then(Value::as_str))
         .or_else(|| str_field(item, "finalSummary"))
         .or_else(|| str_field(item, "failureReason"))
         .filter(|text| !text.is_empty());
-    text.map(|text| vec![ToolCallContent::from(text)])
-        .unwrap_or_default()
+    if let Some(text) = text {
+        out.push(ToolCallContent::from(text));
+    }
+    out
 }
 
 /// The one line a client shows for a tool call: the tool and what it touched.
@@ -323,13 +454,21 @@ pub fn permission(params: &Value) -> (ToolCallUpdate, Vec<PermissionOption>) {
 /// abort.
 pub fn refusal(params: &Value) -> Option<String> {
     let choices = choices(params);
-    let by = |decision: &str| {
+    let by = |decision: &str, scope: Option<&str>| {
         choices
             .iter()
-            .find(|choice| str_field(choice, "decision") == Some(decision))
+            .find(|choice| {
+                str_field(choice, "decision") == Some(decision)
+                    && scope.is_none_or(|want| str_field(choice, "scope") == Some(want))
+            })
             .and_then(|choice| str_field(choice, "choiceId"))
     };
-    by("denied").or_else(|| by("abort")).map(str::to_string)
+    // Prefer a one-time denial so an unanswered prompt never writes a persistent rule.
+    by("denied", Some("once"))
+        .or_else(|| by("denied", None))
+        .or_else(|| by("abort", Some("once")))
+        .or_else(|| by("abort", None))
+        .map(str::to_string)
 }
 
 fn choices(params: &Value) -> &[Value] {
@@ -441,6 +580,20 @@ pub struct Model {
     pub default: bool,
 }
 
+fn format_model_label(id: &str, display_label: Option<&str>) -> String {
+    match display_label {
+        Some(label) if !label.is_empty() && label != id => label.to_string(),
+        _ if id.starts_with("muse-") => id
+            .split('-')
+            .filter(|part| !part.is_empty())
+            .map(capitalized)
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(label) if !label.is_empty() => label.to_string(),
+        _ => id.to_string(),
+    }
+}
+
 pub fn models(list: &Value) -> Vec<Model> {
     let strings = |entry: &Value, name: &str| -> Vec<String> {
         entry
@@ -455,7 +608,8 @@ pub fn models(list: &Value) -> Vec<Model> {
             })
             .unwrap_or_default()
     };
-    list.get("models")
+    let mut models: Vec<Model> = list
+        .get("models")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
@@ -466,8 +620,15 @@ pub fn models(list: &Value) -> Vec<Model> {
             if efforts.is_empty() {
                 efforts = strings(entry, "reasoningEffortVariants");
             }
+            if efforts.is_empty() {
+                efforts = FALLBACK_TIERS
+                    .iter()
+                    .map(|tier| (*tier).to_string())
+                    .collect();
+            }
+            let label = format_model_label(&id, str_field(entry, "displayLabel"));
             Some(Model {
-                label: str_field(entry, "displayLabel").unwrap_or(&id).to_string(),
+                label,
                 provider: str_field(entry, "providerId").map(str::to_string),
                 profile: str_field(entry, "profileId").map(str::to_string),
                 efforts,
@@ -483,47 +644,58 @@ pub fn models(list: &Value) -> Vec<Model> {
                 id,
             })
         })
-        .collect()
+        .collect();
+    models.sort_by_key(|model| !model.default);
+    models
 }
 
 /// The model and reasoning effort pickers, from the catalog and the session's
-/// current choices. A model with no effort tiers has no effort picker.
+/// current choices. Every model exposes an Effort picker, with `"default"` (Auto)
+/// selected until Muse reports or accepts a concrete tier.
 pub fn config_options(
     catalog: &[Model],
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Vec<SessionConfigOption> {
-    let Some(current) = model
+    let current = model
         .and_then(|id| catalog.iter().find(|entry| entry.id == id))
         .or_else(|| catalog.iter().find(|entry| entry.active))
         .or_else(|| catalog.iter().find(|entry| entry.default))
-        .or_else(|| catalog.first())
-    else {
-        return Vec::new();
-    };
-    let choices: Vec<SessionConfigSelectOption> = catalog
-        .iter()
-        .map(|entry| SessionConfigSelectOption::new(entry.id.clone(), entry.label.clone()))
-        .collect();
-    let mut options = vec![
-        SessionConfigOption::select(MODEL_CONFIG, "Model", current.id.clone(), choices)
-            .category(SessionConfigOptionCategory::Model),
-    ];
-    let effort = effort
-        .filter(|effort| current.efforts.iter().any(|tier| tier == effort))
-        .or(current.default_effort.as_deref())
-        .or(current.efforts.first().map(String::as_str));
-    if let Some(effort) = effort.filter(|_| !current.efforts.is_empty()) {
-        let tiers: Vec<SessionConfigSelectOption> = current
-            .efforts
+        .or_else(|| catalog.first());
+    let mut options = Vec::new();
+    let tiers_list: Vec<String> = if let Some(current) = current {
+        let choices: Vec<SessionConfigSelectOption> = catalog
             .iter()
-            .map(|tier| SessionConfigSelectOption::new(tier.clone(), capitalized(tier)))
+            .map(|entry| SessionConfigSelectOption::new(entry.id.clone(), entry.label.clone()))
             .collect();
         options.push(
-            SessionConfigOption::select(EFFORT_CONFIG, "Effort", effort.to_string(), tiers)
-                .category(SessionConfigOptionCategory::ThoughtLevel),
+            SessionConfigOption::select(MODEL_CONFIG, "Model", current.id.clone(), choices)
+                .category(SessionConfigOptionCategory::Model),
         );
-    }
+        if current.efforts.is_empty() {
+            FALLBACK_TIERS.iter().map(|t| (*t).to_string()).collect()
+        } else {
+            current.efforts.clone()
+        }
+    } else {
+        FALLBACK_TIERS.iter().map(|t| (*t).to_string()).collect()
+    };
+    let current_effort = effort
+        .filter(|effort| *effort == DEFAULT_EFFORT || tiers_list.iter().any(|tier| tier == effort))
+        .unwrap_or(DEFAULT_EFFORT);
+    let mut tiers = vec![
+        SessionConfigSelectOption::new(DEFAULT_EFFORT, "Auto")
+            .description("Muse's own default for the model.".to_string()),
+    ];
+    tiers.extend(
+        tiers_list
+            .iter()
+            .map(|tier| SessionConfigSelectOption::new(tier.clone(), capitalized(tier))),
+    );
+    options.push(
+        SessionConfigOption::select(EFFORT_CONFIG, "Effort", current_effort.to_string(), tiers)
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+    );
     options
 }
 
@@ -566,28 +738,145 @@ pub fn plan(params: &Value) -> Plan {
 }
 
 /// One model call's usage, added to the turn's running total.
+/// Maps an MSP `SubscriptionUsage` payload (`usage/changed` params or
+/// `usage/read.usage`) into the `_muse/planUsage` payload shape that Hotline
+/// reads into `PlanUsage`.
+pub fn plan_usage(raw: &Value) -> Option<Value> {
+    let mut windows = Vec::new();
+    if let Some(window) = raw.get("window")
+        && let Some(mapped) = map_window(window, None)
+    {
+        windows.push(mapped);
+    }
+    if let Some(weekly) = raw.get("weekly")
+        && let Some(mapped) = map_window(weekly, Some(("seven_day", 10_080)))
+    {
+        windows.push(mapped);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let at = raw
+        .get("observedAtMs")
+        .and_then(as_positive_i64)
+        .unwrap_or_else(now_ms);
+    let mut payload = json!({
+        "schema": 1,
+        "at": at,
+        "windows": windows,
+    });
+    let tier = str_field(raw, "tierName")
+        .or_else(|| str_field(raw, "tier"))
+        .filter(|name| name.chars().any(char::is_alphabetic));
+    if let Some(plan) = tier {
+        payload["plan"] = json!(plan);
+    }
+    Some(payload)
+}
+
+fn map_window(raw: &Value, fixed: Option<(&str, i64)>) -> Option<Value> {
+    let used_raw = raw.get("usedPercent").and_then(Value::as_f64)?;
+    if !used_raw.is_finite() {
+        return None;
+    }
+    let (kind, window_minutes) = match fixed {
+        Some((kind, minutes)) => (kind.to_string(), minutes),
+        None => {
+            let mins = raw
+                .get("windowDurationMins")
+                .and_then(as_positive_i64)
+                .unwrap_or(300);
+            (window_kind(mins), mins)
+        }
+    };
+    let status = if used_raw >= 100.0 {
+        "limited"
+    } else if used_raw >= 80.0 {
+        "warning"
+    } else {
+        "allowed"
+    };
+    let clamped = used_raw.clamp(0.0, 100.0);
+    let used_json = if clamped.fract() == 0.0 {
+        json!(clamped as i64)
+    } else {
+        json!(clamped)
+    };
+    let mut entry = json!({
+        "kind": kind,
+        "usedPercent": used_json,
+        "windowMinutes": window_minutes,
+        "status": status,
+    });
+    if let Some(resets_at) = raw.get("resetsAtMs").and_then(as_positive_i64) {
+        entry["resetsAt"] = json!(resets_at);
+    }
+    Some(entry)
+}
+
+fn window_kind(minutes: i64) -> String {
+    match minutes {
+        300 => "five_hour".to_string(),
+        10_080 => "seven_day".to_string(),
+        m if m >= 40_320 => "monthly".to_string(),
+        m if m % 60 == 0 => format!("{}h", m / 60),
+        m => format!("{m}m"),
+    }
+}
+
+fn as_positive_i64(value: &Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        (n > 0).then_some(n)
+    } else if let Some(n) = value.as_f64() {
+        (n.is_finite() && n > 0.0 && n <= i64::MAX as f64).then_some(n as i64)
+    } else {
+        None
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 pub fn add_usage(total: Option<Usage>, params: &Value) -> Option<Usage> {
     let usage = params.get("usage")?;
     let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
     let prior = total.unwrap_or_else(|| Usage::new(0, 0, 0));
-    let input = prior.input_tokens + count("inputTokens");
-    let output = prior.output_tokens + count("outputTokens");
+    let input = prior.input_tokens.saturating_add(count("inputTokens"));
+    let output = prior.output_tokens.saturating_add(count("outputTokens"));
     let cached = count("cacheReadTokens").max(count("cachedTokens"));
     Some(
-        Usage::new(input + output, input, output)
-            .cached_read_tokens(prior.cached_read_tokens.unwrap_or(0) + cached)
-            .cached_write_tokens(prior.cached_write_tokens.unwrap_or(0) + count("cacheWriteTokens"))
-            .thought_tokens(prior.thought_tokens.unwrap_or(0) + count("reasoningTokens")),
+        Usage::new(input.saturating_add(output), input, output)
+            .cached_read_tokens(prior.cached_read_tokens.unwrap_or(0).saturating_add(cached))
+            .cached_write_tokens(
+                prior
+                    .cached_write_tokens
+                    .unwrap_or(0)
+                    .saturating_add(count("cacheWriteTokens")),
+            )
+            .thought_tokens(
+                prior
+                    .thought_tokens
+                    .unwrap_or(0)
+                    .saturating_add(count("reasoningTokens")),
+            ),
     )
 }
 
 /// An ACP MCP server as one entry of MSP's `config.mcpServers`, keyed by
 /// name. MSP carries stdio and streamable HTTP; an SSE server has no MSP
 /// transport and is dropped with a note on stderr.
+pub(crate) fn format_sse_skip(name: &str) -> String {
+    format!("muse-acp: Muse has no SSE transport for MCP; skipping {name}")
+}
+
 pub fn mcp_server(
-    server: &agent_client_protocol::schema::v1::McpServer,
+    server: &agent_client_protocol::v1::schema::McpServer,
 ) -> Option<(String, Value)> {
-    use agent_client_protocol::schema::v1::McpServer;
+    use agent_client_protocol::v1::schema::McpServer;
     // A granted server that fails to start should cost the session that one
     // server, not the whole conversation; Muse calls that posture optional.
     match server {
@@ -625,10 +914,7 @@ pub fn mcp_server(
             ))
         }
         McpServer::Sse(sse) => {
-            eprintln!(
-                "muse-acp: Muse has no SSE transport for MCP; skipping {}",
-                sse.name
-            );
+            crate::log_line(&format_sse_skip(&sse.name));
             None
         }
         _ => None,
@@ -642,6 +928,27 @@ pub fn mcp_server(
 /// MSP joins a turn's text parts with nothing between them, so a client that
 /// sends its context and the person's words as separate blocks would have
 /// them run together. Neighbouring text is joined here, a paragraph apart.
+/// Maximum base64 length accepted for an image block (5 MiB).
+pub const MAX_IMAGE_BASE64_BYTES: usize = 5 * 1024 * 1024;
+
+/// Rejects prompts with any image whose base64 exceeds [`MAX_IMAGE_BASE64_BYTES`].
+pub fn validate_images(prompt: &[ContentBlock]) -> Result<(), String> {
+    let mut image_index = 0usize;
+    for block in prompt {
+        if let ContentBlock::Image(image) = block {
+            image_index += 1;
+            let len = image.data.len();
+            if len > MAX_IMAGE_BASE64_BYTES {
+                let mib = len as f64 / (1024.0 * 1024.0);
+                return Err(format!(
+                    "Image {image_index} is {mib:.1} MiB; Muse takes images up to 5 MiB."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn turn_input(prompt: &[ContentBlock], cwd: &Path) -> Vec<Value> {
     let mut parts: Vec<Value> = Vec::new();
     for block in prompt {
@@ -649,7 +956,7 @@ pub fn turn_input(prompt: &[ContentBlock], cwd: &Path) -> Vec<Value> {
             ContentBlock::Text(text) => text.text.clone(),
             ContentBlock::ResourceLink(link) => mention(&link.uri, cwd),
             ContentBlock::Resource(resource) => {
-                use agent_client_protocol::schema::v1::EmbeddedResourceResource;
+                use agent_client_protocol::v1::schema::EmbeddedResourceResource;
                 let EmbeddedResourceResource::TextResourceContents(contents) = &resource.resource
                 else {
                     continue;
@@ -684,13 +991,65 @@ pub fn turn_input(prompt: &[ContentBlock], cwd: &Path) -> Vec<Value> {
     parts
 }
 
+fn normalize_file_uri_path(decoded: String) -> String {
+    let bytes = decoded.as_bytes();
+    // Drop the RFC 8089 leading slash before a Windows drive letter (`/C:/x` -> `C:/x`).
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        decoded[1..].to_string()
+    } else {
+        decoded
+    }
+}
+
 fn mention(uri: &str, cwd: &Path) -> String {
-    let Some(path) = uri.strip_prefix("file://") else {
+    let Some(raw) = uri.strip_prefix("file://") else {
         return uri.to_string();
     };
-    match Path::new(path).strip_prefix(cwd) {
-        Ok(relative) => format!("@{}", relative.display()),
-        Err(_) => format!("@{path}"),
+    let decoded = normalize_file_uri_path(percent_decode(raw));
+    if let Ok(relative) = Path::new(&decoded).strip_prefix(cwd) {
+        let rel = relative.display().to_string();
+        if !rel.chars().any(char::is_whitespace) {
+            return format!("@{rel}");
+        }
+        return format!("Attached file: {decoded}");
+    }
+    if !decoded.chars().any(char::is_whitespace) {
+        format!("@{decoded}")
+    } else {
+        format!("Attached file: {decoded}")
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -841,20 +1200,89 @@ mod tests {
         assert_eq!(refusal(&approval()).as_deref(), Some("c-deny"));
     }
 
+    fn select_values(option: &SessionConfigOption) -> (String, Vec<String>) {
+        use agent_client_protocol::v1::schema::{SessionConfigKind, SessionConfigSelectOptions};
+        let SessionConfigKind::Select(select) = &option.kind else {
+            panic!("expected select option");
+        };
+        let SessionConfigSelectOptions::Ungrouped(opts) = &select.options else {
+            panic!("expected ungrouped options");
+        };
+        (
+            select.current_value.0.to_string(),
+            opts.iter().map(|o| o.value.0.to_string()).collect(),
+        )
+    }
+
     #[test]
     fn the_effort_picker_follows_the_current_model() {
         let catalog = models(&json!({"models": [
             {"modelId": "wonder", "displayLabel": "Wonder", "isActive": true, "isDefault": true,
              "variants": ["low", "high"], "defaultReasoningEffort": "high"},
-            {"modelId": "glimmer", "displayLabel": "Glimmer", "isActive": false, "isDefault": false}
+            {"modelId": "glimmer", "displayLabel": "Glimmer", "isActive": false, "isDefault": false,
+             "variants": ["medium", "max"]}
         ]}));
         let options = config_options(&catalog, None, None);
         assert_eq!(options.len(), 2);
         assert_eq!(options[0].id.0.as_ref(), MODEL_CONFIG);
         assert_eq!(options[1].id.0.as_ref(), EFFORT_CONFIG);
+        let (cur, vals) = select_values(&options[1]);
+        assert_eq!(cur, "default");
+        assert_eq!(vals, vec!["default", "low", "high"]);
+
+        let glimmer = config_options(&catalog, Some("glimmer"), Some("high"));
+        assert_eq!(glimmer.len(), 2);
+        let (cur, vals) = select_values(&glimmer[1]);
+        assert_eq!(cur, "default");
+        assert_eq!(vals, vec!["default", "medium", "max"]);
+    }
+
+    #[test]
+    fn an_unknown_variants_string_falls_back_to_muses_tiers() {
+        let catalog = models(&json!({"models": [
+            {"modelId": "muse-wonder-1.0", "displayLabel": "muse-wonder-1.0",
+             "isActive": false, "isDefault": true, "variants": "unknown"}
+        ]}));
+        assert_eq!(catalog[0].efforts, FALLBACK_TIERS);
+        let options = config_options(&catalog, None, None);
+        let (cur, vals) = select_values(&options[1]);
+        assert_eq!(cur, "default");
         assert_eq!(
-            config_options(&catalog, Some("glimmer"), Some("high")).len(),
-            1
+            vals,
+            vec!["default", "low", "medium", "high", "xhigh", "max"]
+        );
+    }
+
+    #[test]
+    fn default_is_current_until_muse_says_otherwise() {
+        let catalog = models(&json!({"models": [
+            {"modelId": "wonder", "displayLabel": "Wonder", "isDefault": true,
+             "variants": ["low", "medium", "high"], "defaultReasoningEffort": "high"}
+        ]}));
+        let initial = config_options(&catalog, Some("wonder"), None);
+        assert_eq!(select_values(&initial[1]).0, "default");
+        let after = config_options(&catalog, Some("wonder"), Some("medium"));
+        assert_eq!(select_values(&after[1]).0, "medium");
+    }
+
+    #[test]
+    fn muse_ids_read_as_names() {
+        let catalog = models(&json!({"models": [
+            {"modelId": "muse-spark-1.3", "displayLabel": "muse-spark-1.3", "isDefault": false},
+            {"modelId": "muse-wonder-1.0", "displayLabel": "muse-wonder-1.0", "isDefault": true},
+            {"modelId": "custom-model", "displayLabel": "Custom Label", "isDefault": false}
+        ]}));
+        let labels: Vec<(&str, &str)> = catalog
+            .iter()
+            .map(|m| (m.id.as_str(), m.label.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("muse-wonder-1.0", "Muse Wonder 1.0"),
+                ("muse-spark-1.3", "Muse Spark 1.3"),
+                ("custom-model", "Custom Label"),
+            ]
         );
     }
 
@@ -881,6 +1309,45 @@ mod tests {
     }
 
     #[test]
+    fn a_muse_reading_maps_to_hotlines_plan() {
+        // Numeric tier omitted, missing windowDurationMins -> five_hour, 112% -> clamped 100 + limited.
+        let raw = json!({
+            "observedAtMs": 1_791_000_000_000_i64,
+            "tier": "1048576",
+            "window": {"usedPercent": 112, "resetsAtMs": 1_791_018_000_000_i64},
+            "weekly": {"usedPercent": 82, "resetsAtMs": 0}
+        });
+        let mapped = plan_usage(&raw).expect("plan payload");
+        assert_eq!(mapped["schema"], 1);
+        assert_eq!(mapped["at"], 1_791_000_000_000_i64);
+        assert!(mapped.get("plan").is_none());
+        assert_eq!(mapped["windows"][0]["kind"], "five_hour");
+        assert_eq!(mapped["windows"][0]["usedPercent"], 100);
+        assert_eq!(mapped["windows"][0]["windowMinutes"], 300);
+        assert_eq!(mapped["windows"][0]["resetsAt"], 1_791_018_000_000_i64);
+        assert_eq!(mapped["windows"][0]["status"], "limited");
+        assert_eq!(mapped["windows"][1]["kind"], "seven_day");
+        assert_eq!(mapped["windows"][1]["usedPercent"], 82);
+        assert_eq!(mapped["windows"][1]["windowMinutes"], 10_080);
+        assert!(mapped["windows"][1].get("resetsAt").is_none());
+        assert_eq!(mapped["windows"][1]["status"], "warning");
+
+        // Alphabetic tier kept verbatim.
+        let named = plan_usage(&json!({
+            "observedAtMs": 1_791_000_000_000_i64,
+            "tier": "pro",
+            "window": {"usedPercent": 12, "resetsAtMs": 1_791_018_000_000_i64, "windowDurationMins": 300},
+            "weekly": {"usedPercent": 3, "resetsAtMs": 1_791_600_000_000_i64}
+        }))
+        .expect("named plan payload");
+        assert_eq!(named["plan"], "pro");
+        assert_eq!(named["windows"][0]["status"], "allowed");
+
+        // No windows -> None.
+        assert!(plan_usage(&json!({})).is_none());
+    }
+
+    #[test]
     fn usage_accumulates_across_model_calls() {
         let call = json!({"usage": {"inputTokens": 10, "outputTokens": 5, "cachedTokens": 2, "reasoningTokens": 1}});
         let total = add_usage(add_usage(None, &call), &call).expect("usage");
@@ -889,5 +1356,170 @@ mod tests {
             (20, 10, 30)
         );
         assert_eq!(total.cached_read_tokens, Some(4));
+    }
+
+    #[test]
+    fn a_path_with_spaces_is_named_plainly() {
+        let cwd = Path::new("/Users/george/Projects/app");
+        assert_eq!(
+            mention(
+                "file:///Users/george/Library/Application%20Support/Hotline/note.md",
+                cwd,
+            ),
+            "Attached file: /Users/george/Library/Application Support/Hotline/note.md"
+        );
+        assert_eq!(
+            mention("file:///Users/george/Projects/app/my%20file.txt", cwd),
+            "Attached file: /Users/george/Projects/app/my file.txt"
+        );
+        assert_eq!(mention("file:///etc/hosts", cwd), "@/etc/hosts");
+        let spaced_cwd = Path::new("/Users/george/Library/Application Support/Hotline/work");
+        assert_eq!(
+            mention(
+                "file:///Users/george/Library/Application%20Support/Hotline/work/src/lib.rs",
+                spaced_cwd,
+            ),
+            "@src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn an_edit_carries_its_diff() {
+        let mut transcript = Transcript::default();
+        let edit_args = json!({
+            "path": "/repo/src/lib.rs",
+            "old_string": "old()",
+            "new_string": "new()"
+        })
+        .to_string();
+        let updates = transcript.item(&json!({
+            "itemId": "t-edit",
+            "kind": "toolCall",
+            "tool": "str_replace",
+            "status": "completed",
+            "args": edit_args
+        }));
+        assert_eq!(updates.len(), 1);
+        let SessionUpdate::ToolCall(call) = &updates[0] else {
+            panic!("expected tool call");
+        };
+        assert_eq!(call.locations.len(), 1);
+        assert_eq!(call.locations[0].path, Path::new("/repo/src/lib.rs"));
+        assert!(matches!(
+            call.content.as_slice(),
+            [ToolCallContent::Diff(diff)]
+                if diff.path == Path::new("/repo/src/lib.rs")
+                    && diff.old_text.as_deref() == Some("old()")
+                    && diff.new_text == "new()"
+        ));
+
+        let write_args = json!({
+            "file_path": "/repo/new.txt",
+            "content": "hello"
+        })
+        .to_string();
+        let write_updates = transcript.item(&json!({
+            "itemId": "t-write",
+            "kind": "toolCall",
+            "tool": "create_file",
+            "status": "completed",
+            "args": write_args
+        }));
+        let SessionUpdate::ToolCall(write_call) = &write_updates[0] else {
+            panic!("expected write tool call");
+        };
+        assert!(matches!(
+            write_call.content.as_slice(),
+            [ToolCallContent::Diff(diff)]
+                if diff.path == Path::new("/repo/new.txt")
+                    && diff.old_text.is_none()
+                    && diff.new_text == "hello"
+        ));
+    }
+
+    #[test]
+    fn an_argv_command_reads_as_one_line() {
+        let mut transcript = Transcript::default();
+        let args = json!({"command": ["cargo", "test", "-j", "3"]}).to_string();
+        let updates = transcript.item(&json!({
+            "itemId": "t-cmd",
+            "kind": "toolCall",
+            "tool": "shell",
+            "status": "inProgress",
+            "args": args
+        }));
+        let SessionUpdate::ToolCall(call) = &updates[0] else {
+            panic!("expected tool call");
+        };
+        assert_eq!(call.title, "shell: cargo test -j 3");
+        assert_eq!(
+            call.raw_input.as_ref().and_then(|v| v["command"].as_str()),
+            Some("cargo test -j 3")
+        );
+    }
+
+    #[test]
+    fn refusal_prefers_scope_once_over_persistent_deny() {
+        let params = json!({
+            "availableChoices": [
+                {"choiceId": "deny-always", "decision": "denied", "scope": "persistent"},
+                {"choiceId": "deny-once", "decision": "denied", "scope": "once"},
+                {"choiceId": "abort-turn", "decision": "abort", "scope": "once"}
+            ]
+        });
+        assert_eq!(refusal(&params).as_deref(), Some("deny-once"));
+
+        let fallback = json!({
+            "availableChoices": [
+                {"choiceId": "deny-session", "decision": "denied", "scope": "session"}
+            ]
+        });
+        assert_eq!(refusal(&fallback).as_deref(), Some("deny-session"));
+    }
+
+    #[test]
+    fn add_usage_saturates_instead_of_overflowing() {
+        let initial = Usage::new(u64::MAX, u64::MAX, u64::MAX)
+            .cached_read_tokens(u64::MAX)
+            .cached_write_tokens(u64::MAX)
+            .thought_tokens(u64::MAX);
+        let merged = add_usage(
+            Some(initial),
+            &json!({
+                "usage": {
+                    "inputTokens": 10,
+                    "outputTokens": 20,
+                    "cacheReadTokens": 30,
+                    "cacheWriteTokens": 40,
+                    "reasoningTokens": 50
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(merged.total_tokens, u64::MAX);
+        assert_eq!(merged.input_tokens, u64::MAX);
+        assert_eq!(merged.output_tokens, u64::MAX);
+        assert_eq!(merged.cached_read_tokens, Some(u64::MAX));
+        assert_eq!(merged.cached_write_tokens, Some(u64::MAX));
+        assert_eq!(merged.thought_tokens, Some(u64::MAX));
+    }
+
+    #[test]
+    fn windows_file_uri_drops_leading_slash_before_drive_letter() {
+        assert_eq!(
+            mention(
+                "file:///C:/Users/me/repo/src/lib.rs",
+                Path::new("C:/Users/me/repo")
+            ),
+            "@src/lib.rs"
+        );
+        assert_eq!(
+            mention("file:///C:/Other/file.rs", Path::new("C:/Users/me/repo")),
+            "@C:/Other/file.rs"
+        );
+        assert_eq!(
+            mention("file:///tmp/unix.rs", Path::new("/home/me")),
+            "@/tmp/unix.rs"
+        );
     }
 }
