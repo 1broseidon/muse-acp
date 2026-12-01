@@ -37,6 +37,10 @@ use tokio::sync::{mpsc, oneshot};
 pub const LOGIN_METHOD: &str = "muse-login";
 /// `_meta` key and extension method name for Muse plan usage.
 pub const PLAN_USAGE_METHOD: &str = "_muse/planUsage";
+/// `_meta` key emitted on `usage_update` when an unprompted (wake) turn completes.
+pub const TURN_META_KEY: &str = "_muse/turn";
+/// Error message returned by [`serve_with_options`] when `muse serve` exits on its own.
+pub const HOST_EXITED: &str = "muse serve exited";
 /// Minimum Muse Code version supported by this adapter.
 pub const MIN_MUSE: &str = "1.4.25";
 /// Muse Code version this adapter was tested against.
@@ -238,9 +242,15 @@ pub async fn serve_with_options(
             agent_client_protocol::on_receive_notification!(),
         )
         .connect_with(transport, async move |cx: ConnectionTo<Client>| {
+            let mut host_exited = false;
             tokio::select! {
                 () = cx.incoming_closed() => {}
-                () = router.route(cx.clone(), events) => {}
+                () = router.route(cx.clone(), events) => {
+                    host_exited = true;
+                }
+            }
+            if host_exited {
+                return Err(Error::new(-32603, HOST_EXITED));
             }
             Ok(())
         })
@@ -339,6 +349,7 @@ struct Session {
     next_waiter_order: u64,
     /// Turns whose stop timed out; late item notifications for them are dropped.
     abandoned: HashSet<String>,
+    unprompted: HashSet<String>,
     /// Maps seen item ids to the turn id that produced them, for dropping late deltas.
     item_turns: HashMap<String, String>,
     /// Approvals still open, by id, as last presented; and the stages already
@@ -1101,6 +1112,7 @@ impl Bridge {
         if let Some(session) = lock(&self.sessions).get_mut(session_id)
             && let Some(waiter) = session.waiting.remove(from)
         {
+            session.unprompted.remove(to);
             session.waiting.insert(to.to_string(), waiter);
         }
     }
@@ -1493,6 +1505,19 @@ impl Bridge {
                             .as_deref()
                             .is_some_and(|turn| session.abandoned.contains(turn));
                         if !abandoned {
+                            if item.get("kind").and_then(Value::as_str) == Some("agentMessage")
+                                && let Some(phase) =
+                                    item.get("messagePhase").and_then(Value::as_str)
+                                && phase != "finalAnswer"
+                            {
+                                self.warn_once(
+                                    &format!("messagePhase:{phase}"),
+                                    format!(
+                                        "saw agentMessage.messagePhase {phase} from muse serve {}",
+                                        self.host_version()
+                                    ),
+                                );
+                            }
                             updates = session.transcript.item(item);
                         }
                     }
@@ -1512,16 +1537,45 @@ impl Bridge {
                         }
                     }
                 }
-                "turn/started" => session.running = text("turnId"),
+                "turn/started" => {
+                    let turn = text("turnId");
+                    session.running = turn.clone();
+                    if let Some(turn_id) = turn
+                        && !session.waiting.contains_key(&turn_id)
+                    {
+                        session.unprompted.insert(turn_id);
+                    }
+                }
                 "turn/completed" => {
                     let turn = text("turnId").unwrap_or_default();
                     if session.running.as_deref() == Some(turn.as_str()) {
                         session.running = None;
                     }
                     if let Some(waiter) = session.waiting.remove(&turn) {
+                        session.unprompted.remove(&turn);
                         let _ = waiter
                             .done
                             .send(ended(params, waiter.usage, &self.host_version()));
+                    } else if session.unprompted.remove(&turn) && !session.abandoned.contains(&turn)
+                    {
+                        let (used, size) = session.context.unwrap_or((0, 0));
+                        let terminal = params
+                            .get("terminal")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed");
+                        let mut meta = serde_json::Map::new();
+                        meta.insert(
+                            TURN_META_KEY.to_string(),
+                            json!({
+                                "schema": 1,
+                                "turnId": turn,
+                                "terminal": terminal,
+                                "prompted": false,
+                            }),
+                        );
+                        updates.push(SessionUpdate::UsageUpdate(
+                            UsageUpdate::new(used, size).meta(meta),
+                        ));
                     }
                 }
                 "session/tokenUsage" => {

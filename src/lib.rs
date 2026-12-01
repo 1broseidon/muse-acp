@@ -211,15 +211,22 @@ async fn run_serve(options: Options) -> ExitCode {
     .await;
     // The bridge has dropped its end of the host's stdin, which is how
     // `muse serve` is told to shut down; it gets a moment to do so cleanly.
-    if tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .is_err()
-    {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
+    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(res) => res.ok(),
+        Err(_) => {
+            let _ = child.kill().await;
+            child.wait().await.ok()
+        }
+    };
     match served {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.message == bridge::HOST_EXITED => {
+            match status {
+                Some(status) => eprintln!("muse-acp: muse serve exited ({status})"),
+                None => eprintln!("muse-acp: muse serve exited"),
+            }
+            ExitCode::FAILURE
+        }
         Err(error) => {
             eprintln!("muse-acp: {error:?}");
             ExitCode::FAILURE

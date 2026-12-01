@@ -1300,6 +1300,127 @@ async fn list_shows_this_folders_sessions() {
     .await;
 }
 
+#[tokio::test]
+async fn a_wake_turn_ends_with_a_turn_marker() {
+    let seen = with_agent(async |cx, seen| {
+        let session = open(&cx).await;
+        let reply = cx
+            .send_request(prompt(&session, "wake"))
+            .block_task()
+            .await?;
+        assert_eq!(reply.stop_reason, StopReason::EndTurn);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let found = seen.updates.lock().unwrap().iter().any(|u| {
+                matches!(
+                    u,
+                    SessionUpdate::UsageUpdate(usage)
+                    if usage.meta.as_ref().and_then(|m| m.get(bridge::TURN_META_KEY)).is_some()
+                )
+            });
+            if found {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for _muse/turn"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await;
+    let marker = seen
+        .updates
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|u| match u {
+            SessionUpdate::UsageUpdate(usage) => usage
+                .meta
+                .as_ref()
+                .and_then(|m| m.get(bridge::TURN_META_KEY))
+                .map(|turn| (usage.cost.clone(), turn.clone())),
+            _ => None,
+        })
+        .expect("wake turn marker");
+    assert!(marker.0.is_none(), "wake turn update must never set cost");
+    assert_eq!(marker.1["schema"], 1);
+    assert_eq!(marker.1["turnId"], "wake-1");
+    assert_eq!(marker.1["terminal"], "completed");
+    assert_eq!(marker.1["prompted"], false);
+    assert!(
+        seen.texts()
+            .contains(&("agent".to_string(), "background note".to_string())),
+        "non-finalAnswer messagePhase text must still be shown"
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_dies_makes_the_adapter_exit_nonzero() {
+    let (client_io, agent_io) = tokio::io::duplex(1 << 16);
+    let (bridge_io, host_io) = tokio::io::duplex(1 << 16);
+    let (bridge_read, bridge_write) = tokio::io::split(bridge_io);
+    let (msp, events) = Msp::connect(bridge_read, bridge_write);
+    let (agent_read, agent_write) = tokio::io::split(agent_io);
+    let serve = tokio::spawn(bridge::serve(
+        ByteStreams::new(agent_write.compat_write(), agent_read.compat()),
+        msp,
+        events,
+    ));
+    let _client_keepalive = client_io;
+    drop(host_io);
+    let err = tokio::time::timeout(Duration::from_secs(2), serve)
+        .await
+        .expect("bridge exits when host dies")
+        .expect("serve task did not panic")
+        .expect_err("host exit must return an error");
+    assert_eq!(err.message, bridge::HOST_EXITED);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("muse-acp-dead-host-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake = dir.join("dead-muse.sh");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh
+exit 42
+",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake, perms).unwrap();
+
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+            .arg("--muse")
+            .arg(&fake)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("muse-acp spawns");
+        let _stdin = child.stdin.take();
+        let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("adapter exits promptly when host dies")
+            .expect("wait succeeds");
+        let _ = std::fs::remove_file(&fake);
+        let _ = std::fs::remove_dir(&dir);
+        assert!(
+            !output.status.success(),
+            "adapter must exit non-zero when host dies"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("muse-acp: muse serve exited"),
+            "stderr should report host exit, got: {stderr}"
+        );
+    }
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -1514,6 +1635,41 @@ async fn fake_muse(
                             &session,
                             &turn,
                             json!({"terminal": "failed", "error": error}),
+                        )
+                        .await;
+                    }
+                    "wake" => {
+                        complete(
+                            &mut write,
+                            &session,
+                            &turn,
+                            json!({"terminal": "completed"}),
+                        )
+                        .await;
+                        notify(
+                            &mut write,
+                            "turn/started",
+                            json!({"sessionId": session, "turnId": "wake-1"}),
+                        )
+                        .await;
+                        item(
+                            &mut write,
+                            &session,
+                            "item/completed",
+                            json!({
+                                "itemId": "m-wake",
+                                "kind": "agentMessage",
+                                "status": "completed",
+                                "messagePhase": "commentary",
+                                "text": "background note"
+                            }),
+                        )
+                        .await;
+                        complete(
+                            &mut write,
+                            &session,
+                            "wake-1",
+                            json!({"terminal": "completed"}),
                         )
                         .await;
                     }

@@ -9,10 +9,11 @@
 //! person reads goes out once whether it arrived as a delta or a revision.
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, MessageId, PermissionOption, PermissionOptionKind, Plan, PlanEntry,
-    PlanEntryPriority, PlanEntryStatus, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOption, SessionMode, SessionModeState, SessionUpdate, ToolCall,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, Usage,
+    ContentBlock, ContentChunk, Diff, MessageId, PermissionOption, PermissionOptionKind, Plan,
+    PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionMode, SessionModeState,
+    SessionUpdate, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -167,28 +168,39 @@ fn tool_updates(sent: &mut Sent, id: &str, item: &Value) -> Vec<SessionUpdate> {
     }
     let status = tool_status(item);
     let settled = status != ToolCallStatus::InProgress;
+    let raw_input = parse_tool_args(item);
+    let locations = tool_locations(raw_input.as_ref());
     let content = if settled {
-        tool_content(item)
+        tool_content(item, raw_input.as_ref())
     } else {
-        Vec::new()
+        tool_diff(item, raw_input.as_ref())
+            .map(|diff| vec![diff])
+            .unwrap_or_default()
     };
     let mut updates = Vec::new();
     if !sent.tool_announced {
         sent.tool_announced = true;
-        let call = ToolCall::new(id.to_string(), tool_title(item))
+        let mut call = ToolCall::new(id.to_string(), tool_title(item))
             .kind(tool_kind(item))
             .status(status)
-            .content(content.clone())
-            .raw_input(str_field(item, "args").and_then(|args| serde_json::from_str(args).ok()));
+            .content(content)
+            .raw_input(raw_input);
+        if !locations.is_empty() {
+            call = call.locations(locations);
+        }
         updates.push(SessionUpdate::ToolCall(call));
         sent.tool_settled = settled;
         return updates;
     }
     if settled {
         sent.tool_settled = true;
+        let mut fields = ToolCallUpdateFields::new().status(status).content(content);
+        if !locations.is_empty() {
+            fields = fields.locations(locations);
+        }
         updates.push(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
             id.to_string(),
-            ToolCallUpdateFields::new().status(status).content(content),
+            fields,
         )));
     }
     updates
@@ -203,14 +215,92 @@ fn tool_status(item: &Value) -> ToolCallStatus {
     }
 }
 
-fn tool_content(item: &Value) -> Vec<ToolCallContent> {
+fn parse_tool_args(item: &Value) -> Option<Value> {
+    let mut parsed: Value =
+        str_field(item, "args").and_then(|args| serde_json::from_str(args).ok())?;
+    if let Value::Object(ref mut obj) = parsed
+        && let Some(parts) = obj.get("command").and_then(Value::as_array)
+    {
+        let joined: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+        if !joined.is_empty() {
+            obj.insert("command".to_string(), json!(joined.join(" ")));
+        }
+    }
+    Some(parsed)
+}
+
+fn tool_path(args: Option<&Value>) -> Option<&str> {
+    let args = args?;
+    ["path", "file_path", "filePath"]
+        .into_iter()
+        .find_map(|key| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn tool_locations(args: Option<&Value>) -> Vec<ToolCallLocation> {
+    tool_path(args)
+        .map(|path| vec![ToolCallLocation::new(path)])
+        .unwrap_or_default()
+}
+
+fn tool_diff(item: &Value, args: Option<&Value>) -> Option<ToolCallContent> {
+    let tool = str_field(item, "tool")?.to_ascii_lowercase();
+    let args = args?;
+    let path = tool_path(Some(args))?;
+    enum DiffShape {
+        Edit,
+        Write,
+    }
+    const DIFF_TOOLS: &[(&str, DiffShape)] = &[
+        ("str_replace", DiffShape::Edit),
+        ("edit_file", DiffShape::Edit),
+        ("edit", DiffShape::Edit),
+        ("write_file", DiffShape::Write),
+        ("create_file", DiffShape::Write),
+        ("write", DiffShape::Write),
+    ];
+    let shape = DIFF_TOOLS
+        .iter()
+        .find_map(|(name, shape)| (*name == tool).then_some(shape))?;
+    match shape {
+        DiffShape::Edit => {
+            let new_text = ["new_string", "newText", "new_text"]
+                .into_iter()
+                .find_map(|key| args.get(key).and_then(Value::as_str))?;
+            let old_text = ["old_string", "oldText", "old_text"]
+                .into_iter()
+                .find_map(|key| args.get(key).and_then(Value::as_str))
+                .map(str::to_string);
+            Some(ToolCallContent::Diff(
+                Diff::new(path, new_text).old_text(old_text),
+            ))
+        }
+        DiffShape::Write => {
+            let new_text = ["content", "new_text", "newText"]
+                .into_iter()
+                .find_map(|key| args.get(key).and_then(Value::as_str))?;
+            Some(ToolCallContent::Diff(Diff::new(path, new_text)))
+        }
+    }
+}
+
+fn tool_content(item: &Value, args: Option<&Value>) -> Vec<ToolCallContent> {
+    let mut out = Vec::new();
+    if let Some(diff) = tool_diff(item, args) {
+        out.push(diff);
+    }
     let text = str_field(item, "visibleOutput")
         .or_else(|| item.pointer("/result/summary").and_then(Value::as_str))
         .or_else(|| str_field(item, "finalSummary"))
         .or_else(|| str_field(item, "failureReason"))
         .filter(|text| !text.is_empty());
-    text.map(|text| vec![ToolCallContent::from(text)])
-        .unwrap_or_default()
+    if let Some(text) = text {
+        out.push(ToolCallContent::from(text));
+    }
+    out
 }
 
 /// The one line a client shows for a tool call: the tool and what it touched.
@@ -846,12 +936,49 @@ pub fn turn_input(prompt: &[ContentBlock], cwd: &Path) -> Vec<Value> {
 }
 
 fn mention(uri: &str, cwd: &Path) -> String {
-    let Some(path) = uri.strip_prefix("file://") else {
+    let Some(raw) = uri.strip_prefix("file://") else {
         return uri.to_string();
     };
-    match Path::new(path).strip_prefix(cwd) {
-        Ok(relative) => format!("@{}", relative.display()),
-        Err(_) => format!("@{path}"),
+    let decoded = percent_decode(raw);
+    if let Ok(relative) = Path::new(&decoded).strip_prefix(cwd) {
+        let rel = relative.display().to_string();
+        if !rel.chars().any(char::is_whitespace) {
+            return format!("@{rel}");
+        }
+        return format!("Attached file: {decoded}");
+    }
+    if !decoded.chars().any(char::is_whitespace) {
+        format!("@{decoded}")
+    } else {
+        format!("Attached file: {decoded}")
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -1158,5 +1285,105 @@ mod tests {
             (20, 10, 30)
         );
         assert_eq!(total.cached_read_tokens, Some(4));
+    }
+
+    #[test]
+    fn a_path_with_spaces_is_named_plainly() {
+        let cwd = Path::new("/Users/george/Projects/app");
+        assert_eq!(
+            mention(
+                "file:///Users/george/Library/Application%20Support/Hotline/note.md",
+                cwd,
+            ),
+            "Attached file: /Users/george/Library/Application Support/Hotline/note.md"
+        );
+        assert_eq!(
+            mention("file:///Users/george/Projects/app/my%20file.txt", cwd),
+            "Attached file: /Users/george/Projects/app/my file.txt"
+        );
+        assert_eq!(mention("file:///etc/hosts", cwd), "@/etc/hosts");
+        let spaced_cwd = Path::new("/Users/george/Library/Application Support/Hotline/work");
+        assert_eq!(
+            mention(
+                "file:///Users/george/Library/Application%20Support/Hotline/work/src/lib.rs",
+                spaced_cwd,
+            ),
+            "@src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn an_edit_carries_its_diff() {
+        let mut transcript = Transcript::default();
+        let edit_args = json!({
+            "path": "/repo/src/lib.rs",
+            "old_string": "old()",
+            "new_string": "new()"
+        })
+        .to_string();
+        let updates = transcript.item(&json!({
+            "itemId": "t-edit",
+            "kind": "toolCall",
+            "tool": "str_replace",
+            "status": "completed",
+            "args": edit_args
+        }));
+        assert_eq!(updates.len(), 1);
+        let SessionUpdate::ToolCall(call) = &updates[0] else {
+            panic!("expected tool call");
+        };
+        assert_eq!(call.locations.len(), 1);
+        assert_eq!(call.locations[0].path, Path::new("/repo/src/lib.rs"));
+        assert!(matches!(
+            call.content.as_slice(),
+            [ToolCallContent::Diff(diff)]
+                if diff.path == Path::new("/repo/src/lib.rs")
+                    && diff.old_text.as_deref() == Some("old()")
+                    && diff.new_text == "new()"
+        ));
+
+        let write_args = json!({
+            "file_path": "/repo/new.txt",
+            "content": "hello"
+        })
+        .to_string();
+        let write_updates = transcript.item(&json!({
+            "itemId": "t-write",
+            "kind": "toolCall",
+            "tool": "create_file",
+            "status": "completed",
+            "args": write_args
+        }));
+        let SessionUpdate::ToolCall(write_call) = &write_updates[0] else {
+            panic!("expected write tool call");
+        };
+        assert!(matches!(
+            write_call.content.as_slice(),
+            [ToolCallContent::Diff(diff)]
+                if diff.path == Path::new("/repo/new.txt")
+                    && diff.old_text.is_none()
+                    && diff.new_text == "hello"
+        ));
+    }
+
+    #[test]
+    fn an_argv_command_reads_as_one_line() {
+        let mut transcript = Transcript::default();
+        let args = json!({"command": ["cargo", "test", "-j", "3"]}).to_string();
+        let updates = transcript.item(&json!({
+            "itemId": "t-cmd",
+            "kind": "toolCall",
+            "tool": "shell",
+            "status": "inProgress",
+            "args": args
+        }));
+        let SessionUpdate::ToolCall(call) = &updates[0] else {
+            panic!("expected tool call");
+        };
+        assert_eq!(call.title, "shell: cargo test -j 3");
+        assert_eq!(
+            call.raw_input.as_ref().and_then(|v| v["command"].as_str()),
+            Some("cargo test -j 3")
+        );
     }
 }
