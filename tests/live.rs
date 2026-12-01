@@ -4,8 +4,9 @@
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionNotification,
-    SessionUpdate, StopReason,
+    ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionConfigKind,
+    SessionConfigOptionCategory, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    StopReason,
 };
 use agent_client_protocol::{ByteStreams, Client};
 use std::process::Stdio;
@@ -146,4 +147,96 @@ async fn the_installed_muse_passes_the_handshake() {
         .await
         .expect("handshake finished in time")
         .expect("handshake succeeded");
+}
+
+#[tokio::test]
+async fn effort_changes_without_restart() {
+    if !require_muse() {
+        return;
+    }
+    let workspace =
+        std::env::temp_dir().join(format!("muse-acp-live-effort-{}", std::process::id()));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut adapter = Command::new(env!("CARGO_BIN_EXE_muse-acp"))
+        .args(["--", "--provider", "echo", "--no-session-log"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("muse-acp starts");
+    let pid_before = adapter.id();
+    let stdin = adapter.stdin.take().unwrap();
+    let stdout = adapter.stdout.take().unwrap();
+
+    let updates = Arc::new(Mutex::new(Vec::<SessionUpdate>::new()));
+    let heard = updates.clone();
+    let conversation = Client
+        .v1()
+        .on_receive_notification(
+            move |notification: SessionNotification, _cx| {
+                let heard = heard.clone();
+                async move {
+                    heard.lock().unwrap().push(notification.update);
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(
+            ByteStreams::new(stdin.compat_write(), stdout.compat()),
+            async |cx| {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = cx
+                    .send_request(NewSessionRequest::new(&workspace))
+                    .block_task()
+                    .await?;
+                let opts = session.config_options.expect("config options present");
+                let effort = opts
+                    .iter()
+                    .find(|o| o.category == Some(SessionConfigOptionCategory::ThoughtLevel))
+                    .expect("Effort option with thought_level category");
+                assert_eq!(effort.id.0.as_ref(), "effort");
+
+                cx.send_request(SetSessionConfigOptionRequest::new(
+                    session.session_id.clone(),
+                    "effort",
+                    "low",
+                ))
+                .block_task()
+                .await?;
+                let high = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        session.session_id,
+                        "effort",
+                        "high",
+                    ))
+                    .block_task()
+                    .await?;
+                let effort_after = high
+                    .config_options
+                    .iter()
+                    .find(|o| o.id.0.as_ref() == "effort")
+                    .expect("effort option after set");
+                let SessionConfigKind::Select(sel) = &effort_after.kind else {
+                    panic!("expected select");
+                };
+                assert_eq!(sel.current_value.0.as_ref(), "high");
+                Ok(())
+            },
+        );
+    tokio::time::timeout(Duration::from_secs(30), conversation)
+        .await
+        .expect("effort test finished in time")
+        .expect("effort test succeeded");
+    assert_eq!(adapter.id(), pid_before);
+    assert!(updates.lock().unwrap().iter().any(|u| {
+        matches!(u, SessionUpdate::ConfigOptionUpdate(cfg) if cfg.config_options.iter().any(|o| {
+            o.id.0.as_ref() == "effort"
+                && matches!(&o.kind, SessionConfigKind::Select(s) if s.current_value.0.as_ref() == "high")
+        }))
+    }));
+    let _ = std::fs::remove_dir_all(&workspace);
 }

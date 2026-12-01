@@ -22,6 +22,10 @@ use std::path::Path;
 pub const MODEL_CONFIG: &str = "model";
 /// The config option id of the reasoning effort picker.
 pub const EFFORT_CONFIG: &str = "effort";
+/// Value representing Muse's own default reasoning effort for the active model.
+pub const DEFAULT_EFFORT: &str = "default";
+/// Reasoning effort tiers offered when Muse reports `variants: "unknown"` or none.
+pub const FALLBACK_TIERS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Item kinds that are Muse's own machinery rather than conversation: the
 /// reminder children that check a turn's work, hooks, compaction, and side
@@ -466,6 +470,12 @@ pub fn models(list: &Value) -> Vec<Model> {
             if efforts.is_empty() {
                 efforts = strings(entry, "reasoningEffortVariants");
             }
+            if efforts.is_empty() {
+                efforts = FALLBACK_TIERS
+                    .iter()
+                    .map(|tier| (*tier).to_string())
+                    .collect();
+            }
             Some(Model {
                 label: str_field(entry, "displayLabel").unwrap_or(&id).to_string(),
                 provider: str_field(entry, "providerId").map(str::to_string),
@@ -487,43 +497,52 @@ pub fn models(list: &Value) -> Vec<Model> {
 }
 
 /// The model and reasoning effort pickers, from the catalog and the session's
-/// current choices. A model with no effort tiers has no effort picker.
+/// current choices. Every model exposes an Effort picker, with `"default"` (Auto)
+/// selected until Muse reports or accepts a concrete tier.
 pub fn config_options(
     catalog: &[Model],
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Vec<SessionConfigOption> {
-    let Some(current) = model
+    let current = model
         .and_then(|id| catalog.iter().find(|entry| entry.id == id))
         .or_else(|| catalog.iter().find(|entry| entry.active))
         .or_else(|| catalog.iter().find(|entry| entry.default))
-        .or_else(|| catalog.first())
-    else {
-        return Vec::new();
-    };
-    let choices: Vec<SessionConfigSelectOption> = catalog
-        .iter()
-        .map(|entry| SessionConfigSelectOption::new(entry.id.clone(), entry.label.clone()))
-        .collect();
-    let mut options = vec![
-        SessionConfigOption::select(MODEL_CONFIG, "Model", current.id.clone(), choices)
-            .category(SessionConfigOptionCategory::Model),
-    ];
-    let effort = effort
-        .filter(|effort| current.efforts.iter().any(|tier| tier == effort))
-        .or(current.default_effort.as_deref())
-        .or(current.efforts.first().map(String::as_str));
-    if let Some(effort) = effort.filter(|_| !current.efforts.is_empty()) {
-        let tiers: Vec<SessionConfigSelectOption> = current
-            .efforts
+        .or_else(|| catalog.first());
+    let mut options = Vec::new();
+    let tiers_list: Vec<String> = if let Some(current) = current {
+        let choices: Vec<SessionConfigSelectOption> = catalog
             .iter()
-            .map(|tier| SessionConfigSelectOption::new(tier.clone(), capitalized(tier)))
+            .map(|entry| SessionConfigSelectOption::new(entry.id.clone(), entry.label.clone()))
             .collect();
         options.push(
-            SessionConfigOption::select(EFFORT_CONFIG, "Effort", effort.to_string(), tiers)
-                .category(SessionConfigOptionCategory::ThoughtLevel),
+            SessionConfigOption::select(MODEL_CONFIG, "Model", current.id.clone(), choices)
+                .category(SessionConfigOptionCategory::Model),
         );
-    }
+        if current.efforts.is_empty() {
+            FALLBACK_TIERS.iter().map(|t| (*t).to_string()).collect()
+        } else {
+            current.efforts.clone()
+        }
+    } else {
+        FALLBACK_TIERS.iter().map(|t| (*t).to_string()).collect()
+    };
+    let current_effort = effort
+        .filter(|effort| *effort == DEFAULT_EFFORT || tiers_list.iter().any(|tier| tier == effort))
+        .unwrap_or(DEFAULT_EFFORT);
+    let mut tiers = vec![
+        SessionConfigSelectOption::new(DEFAULT_EFFORT, "Auto")
+            .description("Muse's own default for the model.".to_string()),
+    ];
+    tiers.extend(
+        tiers_list
+            .iter()
+            .map(|tier| SessionConfigSelectOption::new(tier.clone(), capitalized(tier))),
+    );
+    options.push(
+        SessionConfigOption::select(EFFORT_CONFIG, "Effort", current_effort.to_string(), tiers)
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+    );
     options
 }
 
@@ -862,21 +881,69 @@ mod tests {
         assert_eq!(refusal(&approval()).as_deref(), Some("c-deny"));
     }
 
+    fn select_values(option: &SessionConfigOption) -> (String, Vec<String>) {
+        use agent_client_protocol::v1::schema::{SessionConfigKind, SessionConfigSelectOptions};
+        let SessionConfigKind::Select(select) = &option.kind else {
+            panic!("expected select option");
+        };
+        let SessionConfigSelectOptions::Ungrouped(opts) = &select.options else {
+            panic!("expected ungrouped options");
+        };
+        (
+            select.current_value.0.to_string(),
+            opts.iter().map(|o| o.value.0.to_string()).collect(),
+        )
+    }
+
     #[test]
     fn the_effort_picker_follows_the_current_model() {
         let catalog = models(&json!({"models": [
             {"modelId": "wonder", "displayLabel": "Wonder", "isActive": true, "isDefault": true,
              "variants": ["low", "high"], "defaultReasoningEffort": "high"},
-            {"modelId": "glimmer", "displayLabel": "Glimmer", "isActive": false, "isDefault": false}
+            {"modelId": "glimmer", "displayLabel": "Glimmer", "isActive": false, "isDefault": false,
+             "variants": ["medium", "max"]}
         ]}));
         let options = config_options(&catalog, None, None);
         assert_eq!(options.len(), 2);
         assert_eq!(options[0].id.0.as_ref(), MODEL_CONFIG);
         assert_eq!(options[1].id.0.as_ref(), EFFORT_CONFIG);
+        let (cur, vals) = select_values(&options[1]);
+        assert_eq!(cur, "default");
+        assert_eq!(vals, vec!["default", "low", "high"]);
+
+        let glimmer = config_options(&catalog, Some("glimmer"), Some("high"));
+        assert_eq!(glimmer.len(), 2);
+        let (cur, vals) = select_values(&glimmer[1]);
+        assert_eq!(cur, "default");
+        assert_eq!(vals, vec!["default", "medium", "max"]);
+    }
+
+    #[test]
+    fn an_unknown_variants_string_falls_back_to_muses_tiers() {
+        let catalog = models(&json!({"models": [
+            {"modelId": "muse-wonder-1.0", "displayLabel": "muse-wonder-1.0",
+             "isActive": false, "isDefault": true, "variants": "unknown"}
+        ]}));
+        assert_eq!(catalog[0].efforts, FALLBACK_TIERS);
+        let options = config_options(&catalog, None, None);
+        let (cur, vals) = select_values(&options[1]);
+        assert_eq!(cur, "default");
         assert_eq!(
-            config_options(&catalog, Some("glimmer"), Some("high")).len(),
-            1
+            vals,
+            vec!["default", "low", "medium", "high", "xhigh", "max"]
         );
+    }
+
+    #[test]
+    fn default_is_current_until_muse_says_otherwise() {
+        let catalog = models(&json!({"models": [
+            {"modelId": "wonder", "displayLabel": "Wonder", "isDefault": true,
+             "variants": ["low", "medium", "high"], "defaultReasoningEffort": "high"}
+        ]}));
+        let initial = config_options(&catalog, Some("wonder"), None);
+        assert_eq!(select_values(&initial[1]).0, "default");
+        let after = config_options(&catalog, Some("wonder"), Some("medium"));
+        assert_eq!(select_values(&after[1]).0, "medium");
     }
 
     #[test]

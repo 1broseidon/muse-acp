@@ -8,7 +8,7 @@
 //! conversation with `session/load` or `session/resume`.
 
 use crate::msp::{Event, Msp, RpcError, command_id};
-use crate::translate::{self, EFFORT_CONFIG, MODEL_CONFIG, Model, Transcript};
+use crate::translate::{self, DEFAULT_EFFORT, EFFORT_CONFIG, MODEL_CONFIG, Model, Transcript};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodTerminal, AuthenticateRequest, AuthenticateResponse,
@@ -285,6 +285,30 @@ impl Session {
             .iter()
             .min_by_key(|(_, waiter)| waiter.order)
             .map(|(turn, _)| turn.clone())
+    }
+
+    fn current_model(&self) -> Option<&Model> {
+        self.model
+            .as_deref()
+            .and_then(|id| self.catalog.iter().find(|entry| entry.id == id))
+            .or_else(|| self.catalog.iter().find(|entry| entry.active))
+            .or_else(|| self.catalog.iter().find(|entry| entry.default))
+            .or_else(|| self.catalog.first())
+    }
+}
+
+fn reconcile_effort(session: &mut Session) {
+    let Some(effort) = session.effort.as_deref() else {
+        return;
+    };
+    if effort == DEFAULT_EFFORT {
+        return;
+    }
+    let supported = session
+        .current_model()
+        .is_some_and(|model| model.efforts.iter().any(|tier| tier == effort));
+    if !supported {
+        session.effort = None;
     }
 }
 
@@ -918,14 +942,39 @@ impl Bridge {
                     .map_err(refused)?;
                 if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
                     session.model = Some(value);
+                    reconcile_effort(session);
                 }
             }
             EFFORT_CONFIG => {
-                let params = json!({"commandId": command_id(), "sessionId": session_id, "reasoningEffort": value});
+                let wire_tier = if value == DEFAULT_EFFORT {
+                    // MSP 1.4.25 `session/setReasoningEffort` requires a concrete tier string
+                    // (non-nullable), so Auto sends the model's default or `"high"`.
+                    lock(&self.sessions)
+                        .get(&session_id)
+                        .and_then(|session| {
+                            session
+                                .current_model()
+                                .and_then(|m| m.default_effort.clone())
+                        })
+                        .unwrap_or_else(|| "high".to_string())
+                } else {
+                    value.clone()
+                };
+                let params = json!({
+                    "commandId": command_id(),
+                    "sessionId": session_id,
+                    "reasoningEffort": wire_tier,
+                });
                 self.msp
                     .request_within("session/setReasoningEffort", params, TIMEOUT_SETTING)
                     .await
-                    .map_err(refused)?;
+                    .map_err(|error| {
+                        if error.kind() == Some("invalidParams") || error.code == -32602 {
+                            Error::invalid_params().data(json!(error.message))
+                        } else {
+                            refused(error)
+                        }
+                    })?;
                 if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
                     session.effort = Some(value);
                 }
@@ -1073,6 +1122,7 @@ impl Bridge {
                 }
                 "session/modelChanged" => {
                     session.model = text("modelId");
+                    reconcile_effort(session);
                     let options = translate::config_options(
                         &session.catalog,
                         session.model.as_deref(),

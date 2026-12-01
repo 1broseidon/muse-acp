@@ -794,6 +794,114 @@ async fn an_oversized_image_is_refused_before_muse_sees_it() {
     assert!(seen.asked("turn/start").is_empty());
 }
 
+#[tokio::test]
+async fn effort_is_set_live_and_reported_back() {
+    let seen = with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let updated = cx
+            .send_request(SetSessionConfigOptionRequest::new(session, "effort", "low"))
+            .block_task()
+            .await?;
+        let effort = updated
+            .config_options
+            .iter()
+            .find(|o| o.id.0.as_ref() == "effort")
+            .expect("effort option");
+        let agent_client_protocol::v1::schema::SessionConfigKind::Select(select) = &effort.kind
+        else {
+            panic!("expected select");
+        };
+        assert_eq!(select.current_value.0.as_ref(), "low");
+        Ok(())
+    })
+    .await;
+    assert!(seen.updates.lock().unwrap().iter().any(|u| {
+        matches!(
+            u,
+            SessionUpdate::ConfigOptionUpdate(cfg)
+            if cfg.config_options.iter().any(|o| o.id.0.as_ref() == "effort")
+        )
+    }));
+}
+
+#[tokio::test]
+async fn a_bad_tier_returns_muses_list() {
+    with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        let err = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session, "effort", "bogus",
+            ))
+            .block_task()
+            .await
+            .expect_err("bogus effort must fail");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        let text = format!("{} {:?}", err.message, err.data);
+        assert!(
+            text.contains("bogus") && text.contains("high") && text.contains("max"),
+            "expected Muse's valid tier list, got: {text}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_model_change_keeps_a_level_it_has() {
+    with_agent(async |cx, _| {
+        let session = open(&cx).await;
+        // Both wonder ([low, high, max]) and spark ([low, max]) have "low".
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            session.clone(),
+            "effort",
+            "low",
+        ))
+        .block_task()
+        .await?;
+        let kept = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.clone(),
+                "model",
+                "spark",
+            ))
+            .block_task()
+            .await?;
+        let effort_of = |opts: &[agent_client_protocol::v1::schema::SessionConfigOption]| {
+            let opt = opts.iter().find(|o| o.id.0.as_ref() == "effort").unwrap();
+            let agent_client_protocol::v1::schema::SessionConfigKind::Select(s) = &opt.kind else {
+                panic!("expected select");
+            };
+            s.current_value.0.to_string()
+        };
+        assert_eq!(effort_of(&kept.config_options), "low");
+
+        // Switch back to wonder, pick "high" (which spark lacks), then switch to spark -> resets to default.
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            session.clone(),
+            "model",
+            "wonder",
+        ))
+        .block_task()
+        .await?;
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            session.clone(),
+            "effort",
+            "high",
+        ))
+        .block_task()
+        .await?;
+        let reset = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session, "model", "spark",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(effort_of(&reset.config_options), "default");
+        Ok(())
+    })
+    .await;
+}
+
 /// A Muse host with just enough behaviour for the tests above.
 async fn fake_muse(
     io: DuplexStream,
@@ -1100,13 +1208,62 @@ async fn fake_muse(
                 )
                 .await;
             }
-            "session/setApprovalMode" | "session/setModel" | "session/setReasoningEffort" => {
+            "session/setApprovalMode" => {
                 answer(
                     &mut write,
                     &id,
                     json!({"commandId": params["commandId"], "status": "accepted"}),
                 )
                 .await
+            }
+            "session/setModel" => {
+                let model_id = params["model"]["modelId"]
+                    .as_str()
+                    .unwrap_or("wonder")
+                    .to_string();
+                notify(
+                    &mut write,
+                    "session/modelChanged",
+                    json!({"sessionId": session, "modelId": model_id}),
+                )
+                .await;
+                answer(
+                    &mut write,
+                    &id,
+                    json!({"commandId": params["commandId"], "status": "accepted"}),
+                )
+                .await
+            }
+            "session/setReasoningEffort" => {
+                let tier = params["reasoningEffort"].as_str().unwrap_or_default();
+                let valid = [
+                    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                ];
+                if !valid.contains(&tier) {
+                    let error = json!({
+                        "code": -32602,
+                        "message": format!("unknown variant `{tier}`, expected one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`"),
+                        "data": {"kind": "invalidParams"}
+                    });
+                    line_out(
+                        &mut write,
+                        json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                    )
+                    .await;
+                } else {
+                    notify(
+                        &mut write,
+                        "session/reasoningEffortChanged",
+                        json!({"sessionId": session, "reasoningEffort": tier, "source": "user"}),
+                    )
+                    .await;
+                    answer(
+                        &mut write,
+                        &id,
+                        json!({"commandId": params["commandId"], "status": "accepted"}),
+                    )
+                    .await;
+                }
             }
             "initialized" => {}
             other => panic!("the fake host has no answer for {other}"),
